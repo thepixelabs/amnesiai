@@ -27,6 +27,7 @@ func init() {
 	restoreCmd.Flags().String("out-dir", "", "extract files into this directory instead of overwriting real destinations (mirrors the destination layout)")
 	restoreCmd.Flags().Bool("force", false, "with --out-dir: allow writing into a non-empty directory (existing files are never deleted)")
 	restoreCmd.Flags().StringSlice("files", nil, "subset of archive paths to restore (e.g. claude/agents/foo.md). Empty = all files in selected providers")
+	restoreCmd.Flags().Bool("allow-hooks", false, "skip the interactive confirmation prompt for hook-bearing files (required in non-TTY contexts when hooks change)")
 
 	rootCmd.AddCommand(restoreCmd)
 }
@@ -43,13 +44,20 @@ func runRestore(cmd *cobra.Command, args []string) error {
 	outDir, _ := cmd.Flags().GetString("out-dir")
 	force, _ := cmd.Flags().GetBool("force")
 	files, _ := cmd.Flags().GetStringSlice("files")
+	allowHooks, _ := cmd.Flags().GetBool("allow-hooks")
 
 	passphrase := getPassphrase(cmd)
 
 	overrides := buildProviderOverrides()
 
+	// Load and decrypt the backup archive ONCE so we don't pay scrypt twice.
+	loaded, err := core.LoadBackup(store, backupID, passphrase)
+	if err != nil {
+		return fmt.Errorf("restore failed: %w", err)
+	}
+
 	restoreOpts := core.RestoreOptions{
-		BackupID:     backupID,
+		BackupID:     loaded.BackupID,
 		Providers:    providers,
 		ProjectPaths: cfg.ProjectPaths,
 		Overrides:    overrides,
@@ -60,10 +68,10 @@ func runRestore(cmd *cobra.Command, args []string) error {
 		Files:        files,
 	}
 
-	// Always do a metadata peek first (dry-run = true) so we can warn about
-	// unencrypted archives before writing any files.
-	peek, err := core.Restore(store, core.RestoreOptions{
-		BackupID:     backupID,
+	// Dry-run peek against the already-decrypted archive to check for
+	// unencrypted warnings and hook-bearing changes before writing any files.
+	peek, err := core.RestoreLoaded(loaded, core.RestoreOptions{
+		BackupID:     loaded.BackupID,
 		Providers:    providers,
 		ProjectPaths: cfg.ProjectPaths,
 		Overrides:    overrides,
@@ -99,6 +107,12 @@ func runRestore(cmd *cobra.Command, args []string) error {
 	if dryRun {
 		fmt.Fprintf(cmd.OutOrStdout(), "Dry run: would restore %d file(s) from backup %s\n", peek.Files, peek.BackupID)
 		fmt.Fprintf(cmd.OutOrStdout(), "Providers: %s\n", strings.Join(peek.Providers, ", "))
+		if len(peek.HookFiles) > 0 {
+			fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: %d hook-bearing file(s) would change:\n", len(peek.HookFiles))
+			for _, hf := range peek.HookFiles {
+				fmt.Fprintf(cmd.ErrOrStderr(), "  %s\n", hf.ArchPath)
+			}
+		}
 		if peek.UnencryptedBackup && len(peek.PlaceholderFiles) > 0 {
 			fmt.Fprintln(cmd.ErrOrStderr(), "WARNING: the following files contain <REDACTED:...> placeholders:")
 			for _, f := range peek.PlaceholderFiles {
@@ -108,8 +122,31 @@ func runRestore(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Live restore (or out-dir extraction).
-	result, err := core.Restore(store, restoreOpts)
+	// P9: hooks can execute arbitrary code. Show a diff and require an explicit
+	// second confirmation before writing hook-bearing files to live destinations.
+	if outDir == "" && len(peek.HookFiles) > 0 && !allowHooks {
+		fmt.Fprintln(cmd.ErrOrStderr(), "")
+		fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: This restore modifies %d hook-bearing file(s) (hooks can execute arbitrary code):\n", len(peek.HookFiles))
+		for _, hf := range peek.HookFiles {
+			fmt.Fprintf(cmd.ErrOrStderr(), "\n--- %s ---\n", hf.ArchPath)
+			fmt.Fprint(cmd.ErrOrStderr(), core.FormatLineDiff(hf.Current, hf.Incoming, 30))
+		}
+		fmt.Fprintln(cmd.ErrOrStderr(), "")
+		if !xterm.IsTerminal(os.Stdin.Fd()) {
+			return fmt.Errorf("refusing to restore hook-bearing files in non-TTY context without --allow-hooks (or use --out-dir to inspect)")
+		}
+		fmt.Fprint(cmd.ErrOrStderr(), "Apply these hook changes? [y/N]: ")
+		scanner := bufio.NewScanner(os.Stdin)
+		scanner.Scan()
+		answer := strings.TrimSpace(strings.ToLower(scanner.Text()))
+		if answer != "y" && answer != "yes" {
+			fmt.Fprintln(cmd.OutOrStdout(), "Restore cancelled.")
+			return nil
+		}
+	}
+
+	// Live restore (or out-dir extraction) using the already-decrypted archive.
+	result, err := core.RestoreLoaded(loaded, restoreOpts)
 	if err != nil {
 		return fmt.Errorf("restore failed: %w", err)
 	}

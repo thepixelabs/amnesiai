@@ -13,7 +13,9 @@ import (
 
 	"github.com/thepixelabs/amnesiai/internal/config"
 	providerregistry2 "github.com/thepixelabs/amnesiai/internal/provider"
+	"github.com/thepixelabs/amnesiai/internal/remote"
 	"github.com/thepixelabs/amnesiai/internal/storage"
+	"github.com/thepixelabs/amnesiai/internal/version"
 )
 
 var (
@@ -28,13 +30,15 @@ var rootCmd = &cobra.Command{
 	Short: "Back up and restore AI coding assistant configurations",
 	Long: `amnesiai is an open-source CLI that backs up and restores
 configuration files for AI coding assistants including
-Claude Code, Gemini CLI, GitHub Copilot, and Codex CLI.
+Claude Code, Gemini CLI / Antigravity, GitHub Copilot, Codex CLI,
+OpenCode, and shared Agent Skills (~/.agents).
 
 It supports multiple storage modes (local, git-local, git-remote),
 age encryption, secret scanning, and intelligent git commit messages.`,
 	Example: `  amnesiai
   amnesiai backup --providers claude,gemini
   amnesiai restore --id 20240416T143022`,
+	Version:       version.Version,
 	Args:          cobra.NoArgs,
 	SilenceUsage:  true,
 	SilenceErrors: true,
@@ -70,6 +74,15 @@ func init() {
 	// Bind flags to viper.
 	_ = v.BindPFlag("storage_mode", rootCmd.PersistentFlags().Lookup("storage-mode"))
 	_ = v.BindPFlag("backup_dir", rootCmd.PersistentFlags().Lookup("backup-dir"))
+
+	rootCmd.AddCommand(&cobra.Command{
+		Use:   "version",
+		Short: "Print the amnesiai version",
+		Args:  cobra.NoArgs,
+		Run: func(cmd *cobra.Command, _ []string) {
+			fmt.Fprintf(cmd.OutOrStdout(), "amnesiai %s\n", version.Version)
+		},
+	})
 }
 
 func initConfig() error {
@@ -184,6 +197,44 @@ func getStorage() (storage.Storage, error) {
 		return nil, err
 	}
 	return storage.New(cfg.StorageMode, cfg.BackupDir)
+}
+
+// getWriteStorage creates a Storage backend suitable for mutating operations
+// (backup, delete, prune). Unlike getStorage, it honours cfg.AutoPush (and any
+// caller-supplied noPush override) and resolves scoped GH_TOKEN / GITLAB_TOKEN
+// credentials for multi-account git-remote bindings.
+func getWriteStorage(noPush bool) (storage.Storage, error) {
+	if !cfg.AutoPush {
+		noPush = true
+	}
+
+	var tokenEnv []string
+	if cfg.StorageMode == "git-remote" && cfg.GitRemote.URL != "" {
+		st, stErr := config.LoadState()
+		if stErr != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not load state for token resolution: %v\n", stErr)
+		} else if binding, ok := st.LookupBinding(cfg.GitRemote.URL); ok {
+			switch binding.Host {
+			case "github":
+				if tok, tokErr := remote.GHToken(binding.Account); tokErr == nil && tok != "" {
+					tokenEnv = []string{"GH_TOKEN=" + tok}
+				} else if tokErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: could not fetch GH token for %s: %v\n", binding.Account, tokErr)
+				}
+			case "gitlab":
+				if tok, tokErr := remote.GLabToken(binding.Account); tokErr == nil && tok != "" {
+					tokenEnv = []string{"GITLAB_TOKEN=" + tok}
+				} else if tokErr != nil {
+					fmt.Fprintf(os.Stderr, "warning: could not fetch GitLab token for %s: %v\n", binding.Account, tokErr)
+				}
+			}
+		}
+	}
+
+	if err := ensureGitInitIfNeeded(); err != nil {
+		return nil, err
+	}
+	return storage.NewWithOptions(cfg.StorageMode, cfg.BackupDir, noPush, tokenEnv)
 }
 
 // buildProviderOverrides converts user-facing config.ProviderOverride entries

@@ -64,7 +64,7 @@ func runPrune(cmd *cobra.Command, _ []string) error {
 		return nil
 	}
 
-	store, err := getStorage()
+	store, err := getWriteStorage(false)
 	if err != nil {
 		return err
 	}

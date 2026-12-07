@@ -37,9 +37,10 @@ jobs:
           cache: true
 
       - name: Run tests
-        # 20m timeout: scrypt-factor-20 + race-detector pushes encrypted
-        # round-trip tests past Go's default 10m on the macOS runner.
-        run: go test -race -timeout 20m -coverprofile=coverage.out ./...
+        # -p 1 avoids running internal/core and internal/crypto concurrently:
+        # scrypt-factor-20 (~1 GiB) + -race shadow memory (~4x) in two packages
+        # simultaneously can exceed the ubuntu-latest runner's 7 GiB RAM limit.
+        run: go test -race -p 1 -timeout 20m -coverprofile=coverage.out ./...
 
   test-macos:
     name: "Test (macos-latest)"

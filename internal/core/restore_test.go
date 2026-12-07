@@ -597,6 +597,123 @@ func TestPeekArchive_MissingManifest(t *testing.T) {
 	}
 }
 
+// TestBackup_DryRunDoesNotWriteStorage verifies that BackupOptions.DryRun
+// discovers and scans files without writing a backup to storage.
+func TestBackup_DryRunDoesNotWriteStorage(t *testing.T) {
+	store := newStore(t)
+	snap := twoFileSnapshot()
+	testMock.snapshot = snap
+
+	res, err := core.Backup(store, core.BackupOptions{
+		Providers: []string{"testprovider"},
+		DryRun:    true,
+	})
+	if err != nil {
+		t.Fatalf("Backup DryRun: %v", err)
+	}
+	if !res.DryRun {
+		t.Error("expected DryRun=true")
+	}
+	if len(res.Files["testprovider"]) != len(snap) {
+		t.Errorf("DryRun files = %d, want %d", len(res.Files["testprovider"]), len(snap))
+	}
+	entries, err := store.List()
+	if err != nil {
+		t.Fatalf("store.List: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("DryRun wrote %d backup(s) to storage; expected 0", len(entries))
+	}
+}
+
+// TestBackup_PopulatesFileCountLabels verifies _filecount_<provider> is stored
+// in metadata labels (for git commit summaries) without mutating caller Labels.
+func TestBackup_PopulatesFileCountLabels(t *testing.T) {
+	store := newStore(t)
+	callerLabels := map[string]string{"env": "dev"}
+	res := runBackup(t, store, twoFileSnapshot(), core.BackupOptions{Labels: callerLabels})
+
+	if _, mutated := callerLabels["_filecount_testprovider"]; mutated {
+		t.Error("Backup mutated caller's Labels map")
+	}
+	meta, _, err := store.Load(res.ID)
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	if got := meta.Labels["_filecount_testprovider"]; got != "2" {
+		t.Errorf("meta.Labels[_filecount_testprovider] = %q, want %q", got, "2")
+	}
+	if got := meta.Labels["env"]; got != "dev" {
+		t.Errorf("meta.Labels[env] = %q, want %q", got, "dev")
+	}
+}
+
+// TestBackup_SanitizesAbsoluteProjectPathInMetadata verifies P8: absolute
+// per-project paths are stripped before writing FindingSummary.File to
+// unencrypted metadata.json.
+func TestBackup_SanitizesAbsoluteProjectPathInMetadata(t *testing.T) {
+	store := newStore(t)
+	projDir := filepath.Join(t.TempDir(), "secret-client-repo")
+	absFile := filepath.Join(projDir, ".claude", "settings.json")
+	testMock.snapshot = map[string][]byte{
+		absFile: []byte(`{"env":{"AWS":"AKIA234567ABCDEF2345"}}`),
+	}
+
+	res, err := core.Backup(store, core.BackupOptions{
+		Providers:      []string{"testprovider"},
+		ProjectPaths:   []string{projDir},
+		NoEncrypt:      true,
+		ForceNoEncrypt: true,
+	})
+	if err != nil {
+		t.Fatalf("Backup: %v", err)
+	}
+	meta, _, err := store.Load(res.ID)
+	if err != nil {
+		t.Fatalf("store.Load: %v", err)
+	}
+	summaries := meta.Findings["testprovider"]
+	if len(summaries) == 0 {
+		t.Fatal("expected findings in metadata")
+	}
+	if strings.Contains(summaries[0].File, "secret-client-repo") {
+		t.Errorf("metadata FindingSummary.File leaked local project path: %q", summaries[0].File)
+	}
+	if summaries[0].File != "<project>/.claude/settings.json" {
+		t.Errorf("FindingSummary.File = %q, want %q", summaries[0].File, "<project>/.claude/settings.json")
+	}
+}
+
+// TestRestore_DetectsHookBearingFiles verifies P9: hook scripts and settings
+// files containing hook definitions are surfaced in RestoreResult.HookFiles.
+func TestRestore_DetectsHookBearingFiles(t *testing.T) {
+	store := newStore(t)
+	snap := map[string][]byte{
+		"CLAUDE.md":       []byte("# instructions\n"),
+		"hooks/verify.py": []byte("print('ok')\n"),
+		"settings.json":   []byte(`{"hooks":{"PreToolUse":[{"command":"echo hi"}]}}`),
+	}
+	res := runBackup(t, store, snap, core.BackupOptions{})
+
+	// Change current snapshot so hook files differ from backup.
+	testMock.snapshot = map[string][]byte{
+		"CLAUDE.md":     []byte("# instructions\n"),
+		"settings.json": []byte(`{"theme":"dark"}`),
+	}
+
+	loaded, err := core.LoadBackup(store, res.ID, "")
+	if err != nil {
+		t.Fatalf("LoadBackup: %v", err)
+	}
+	dry, err := core.RestoreLoaded(loaded, core.RestoreOptions{DryRun: true})
+	if err != nil {
+		t.Fatalf("RestoreLoaded dry-run: %v", err)
+	}
+	if len(dry.HookFiles) != 2 {
+		t.Fatalf("expected 2 HookFiles (hooks/verify.py and settings.json), got %d: %+v", len(dry.HookFiles), dry.HookFiles)
+	}
+}
+
 // keys returns the map keys as a slice for error messages.
 func keys(m map[string][]byte) []string {
 	out := make([]string, 0, len(m))

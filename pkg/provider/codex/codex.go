@@ -1,98 +1,79 @@
 // Package codex implements the amnesiai Provider for OpenAI Codex CLI
-// configuration.
+// configuration under ~/.codex/ (or $CODEX_HOME).
 //
-// Backed-up paths under ~/.codex/:
-//   - config.toml         (top-level Codex CLI configuration)
-//   - AGENTS.md           (custom instructions; if present)
-//   - instructions.md     (legacy instructions file; if present)
-//   - agents/*.toml       (user-authored agent definitions)
-//   - rules/default.rules (global behavioural rules)
-//   - memories/**         (durable Codex memory files)
-//   - skills/**           (user-authored skills, EXCLUDING any path under
-//     skills/.system/ which ships with the binary and is replaced on update)
+// Backed-up top-level files under ~/.codex/:
+//   - config.toml            top-level Codex CLI configuration
+//   - <profile>.config.toml  isolated named profile configurations
+//   - AGENTS.md              custom global instructions
+//   - AGENTS.override.md     global instruction overrides
+//   - instructions.md        legacy instructions file
+//   - hooks.json             global hook definitions
 //
-// Excluded:
-//   - auth.json, history.jsonl, sessions/, log/, logs_*.sqlite*,
-//     state_*.sqlite*, models_cache.json, installation_id, version.json,
-//     .personality_migration, .tmp/, tmp/, shell_snapshots/, cache/, .DS_Store
-//   - Any file whose base name ends with ".key", or contains "token",
-//     "credential", "auth", or "secret" (case-insensitive). The auth/secret
-//     additions match the gemini and copilot defenders for consistency.
+// Backed-up subdirectories under ~/.codex/:
+//   - agents/*.toml          user-authored agent definitions
+//   - rules/*.rules          behavioural rule files
+//   - memories/**            durable Codex memory files
+//   - skills/**              user-authored skills (excludes hidden dirs like .system/)
+//   - hooks/**               managed hook scripts (excludes __pycache__/ and *.pyc)
+//
+// Per-project files (for each path in ProjectPaths):
+//   - <project>/AGENTS.md
+//   - <project>/AGENTS.override.md
+//   - <project>/.codex/config.toml
+//   - <project>/.codex/rules/*.rules
 package codex
 
 import (
-	"bytes"
 	"fmt"
-	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/thepixelabs/amnesiai/internal/provider"
+	"github.com/thepixelabs/amnesiai/internal/provider/fsutil"
 )
 
-// defaultTopLevelFiles is the set of file basenames directly under ~/.codex/
-// that are in scope. User overrides extend or shrink this set.
 var defaultTopLevelFiles = map[string]bool{
-	"config.toml":     true,
-	"AGENTS.md":       true,
-	"instructions.md": true,
+	"config.toml":        true,
+	"AGENTS.md":          true,
+	"AGENTS.override.md": true,
+	"instructions.md":    true,
+	"hooks.json":         true,
 }
 
-// allowedTopLevelDirs is the set of directory names directly under ~/.codex/
-// that are walked recursively. Each entry pairs the directory name with a
-// per-file predicate. Returning false from the predicate skips the file.
 var allowedTopLevelDirs = map[string]func(rel string) bool{
-	// agents/<name>.toml — only TOML files.
 	"agents": func(rel string) bool {
-		return strings.HasSuffix(strings.ToLower(filepath.Base(rel)), ".toml")
+		return fsutil.NotHidden(rel) && strings.HasSuffix(strings.ToLower(filepath.Base(rel)), ".toml")
 	},
-	// rules/ — only the canonical default.rules file. The previous
-	// implementation hard-coded this; preserve the narrow scope.
 	"rules": func(rel string) bool {
-		return filepath.Base(rel) == "default.rules"
+		return fsutil.NotHidden(rel) && strings.HasSuffix(strings.ToLower(filepath.Base(rel)), ".rules")
 	},
-	// memories/ — every regular file under it (Codex itself decides the
-	// layout; memory files are core user-state per OpenAI's docs).
-	"memories": func(rel string) bool {
-		return !strings.HasPrefix(filepath.Base(rel), ".")
-	},
-	// skills/ — user-authored skills only. Anything inside .system/ ships
-	// with the binary (replaced on update) per project decisions and must be
-	// excluded.
-	"skills": func(rel string) bool {
-		// rel is relative to the codex base dir, e.g. "skills/.system/foo".
-		// Reject any path component named ".system" (case-sensitive — the
-		// upstream convention).
-		for _, part := range strings.Split(rel, string(filepath.Separator)) {
-			if part == ".system" {
-				return false
-			}
-		}
-		return !strings.HasPrefix(filepath.Base(rel), ".")
-	},
+	"memories": fsutil.NotHidden,
+	"skills":   fsutil.NotHidden,
+	"hooks":    fsutil.NotHidden,
 }
 
-// isExcludedFile reports whether a file base name matches the codex exclusion
-// rules. Case-insensitive substring match on the basename.
-func isExcludedFile(name string) bool {
-	lower := strings.ToLower(name)
-	if strings.HasSuffix(lower, ".key") {
+func isAllowedTopLevelFile(allowlist map[string]bool, name string) bool {
+	if allowlist[name] {
 		return true
 	}
-	for _, term := range []string{"token", "credential", "auth", "secret"} {
-		if strings.Contains(lower, term) {
-			return true
-		}
-	}
-	// Defensive: explicitly reject sqlite databases that ended up in scope
-	// (logs_*.sqlite, state_*.sqlite). They aren't user-authored config and
-	// they encode hostnames + timing data we shouldn't ship across machines.
-	if strings.HasSuffix(lower, ".sqlite") || strings.Contains(lower, ".sqlite-") {
+	// Support named Codex CLI profiles (<profile>.config.toml).
+	if !fsutil.IsJunkFile(name) && strings.HasSuffix(name, ".config.toml") && len(name) > len(".config.toml") {
 		return true
 	}
 	return false
+}
+
+func resolveBaseDir() (string, error) {
+	if v := os.Getenv("CODEX_HOME"); v != "" {
+		return fsutil.ExpandHome(v), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("codex: cannot determine home directory: %w", err)
+	}
+	return filepath.Join(home, ".codex"), nil
 }
 
 // Compile-time assertion: *Provider must satisfy the provider.Provider interface.
@@ -100,86 +81,87 @@ var _ provider.Provider = (*Provider)(nil)
 
 // Provider implements provider.Provider for OpenAI Codex CLI.
 type Provider struct {
-	baseDir       string          // absolute path to ~/.codex/
-	topLevelFiles map[string]bool // effective top-level file allowlist (defaults +/- overrides)
+	baseDir       string
+	projectPaths  []string
+	topLevelFiles map[string]bool
 }
 
 func init() {
 	provider.RegisterFactory("codex", func(o provider.ProviderOpts) (provider.Provider, error) {
-		home, err := os.UserHomeDir()
+		baseDir, err := resolveBaseDir()
 		if err != nil {
-			return nil, fmt.Errorf("codex: cannot determine home directory: %w", err)
+			return nil, err
 		}
 		return &Provider{
-			baseDir:       filepath.Join(home, ".codex"),
-			topLevelFiles: applyOverride(defaultTopLevelFiles, o.Overrides["codex"]),
+			baseDir:       baseDir,
+			projectPaths:  o.ProjectPaths,
+			topLevelFiles: fsutil.ApplyOverride(defaultTopLevelFiles, o.Overrides["codex"]),
 		}, nil
 	})
 }
 
-// applyOverride returns a copy of base extended by extras and shrunk by
-// excludes. Both lists are case-sensitive basenames.
-func applyOverride(base map[string]bool, ov provider.ProviderOverride) map[string]bool {
-	out := make(map[string]bool, len(base)+len(ov.ExtraFiles))
-	for k, v := range base {
-		out[k] = v
-	}
-	for _, f := range ov.ExtraFiles {
-		if f != "" {
-			out[f] = true
-		}
-	}
-	for _, f := range ov.ExcludeFiles {
-		delete(out, f)
-	}
-	return out
-}
-
-// New returns a new Codex Provider targeting ~/.codex/.
+// New returns a new Codex Provider targeting $CODEX_HOME or ~/.codex/.
 func New() (*Provider, error) {
-	home, err := os.UserHomeDir()
+	baseDir, err := resolveBaseDir()
 	if err != nil {
-		return nil, fmt.Errorf("codex: cannot determine home directory: %w", err)
+		return nil, err
 	}
 	return &Provider{
-		baseDir:       filepath.Join(home, ".codex"),
-		topLevelFiles: applyOverride(defaultTopLevelFiles, provider.ProviderOverride{}),
+		baseDir:       baseDir,
+		topLevelFiles: fsutil.ApplyOverride(defaultTopLevelFiles, provider.ProviderOverride{}),
 	}, nil
 }
 
 // NewWithBaseDir returns a Provider targeting an explicit base directory.
-// Intended for testing; production code should use New().
 func NewWithBaseDir(baseDir string) *Provider {
 	return &Provider{
 		baseDir:       baseDir,
-		topLevelFiles: applyOverride(defaultTopLevelFiles, provider.ProviderOverride{}),
+		topLevelFiles: fsutil.ApplyOverride(defaultTopLevelFiles, provider.ProviderOverride{}),
 	}
 }
 
-// NewWithBaseDirOverrides returns a Provider with the given override applied
-// to the default top-level allowlist. Intended for testing the override
-// mechanism; production code goes through the registered factory.
+// NewWithProjects returns a Provider targeting baseDir and projectPaths.
+func NewWithProjects(baseDir string, projectPaths []string) *Provider {
+	return &Provider{
+		baseDir:       baseDir,
+		projectPaths:  projectPaths,
+		topLevelFiles: fsutil.ApplyOverride(defaultTopLevelFiles, provider.ProviderOverride{}),
+	}
+}
+
+// NewWithBaseDirOverrides returns a Provider with overrides applied.
 func NewWithBaseDirOverrides(baseDir string, ov provider.ProviderOverride) *Provider {
 	return &Provider{
 		baseDir:       baseDir,
-		topLevelFiles: applyOverride(defaultTopLevelFiles, ov),
+		topLevelFiles: fsutil.ApplyOverride(defaultTopLevelFiles, ov),
 	}
 }
 
-// Name returns "codex".
-func (p *Provider) Name() string { return "codex" }
-
-// BaseDir returns the absolute path to ~/.codex/. Used by the restore
-// orchestrator to refuse --out-dir values that clash with the real destination.
+func (p *Provider) Name() string    { return "codex" }
 func (p *Provider) BaseDir() string { return p.baseDir }
 
 // Discover returns absolute paths of all files managed by this provider.
-// Returns (nil, nil) if ~/.codex/ does not exist.
-//
-// Symlink handling: symlinks-to-files are followed (so dotfile-management
-// setups capture the target's bytes). Symlinks-to-directories are skipped
-// to avoid traversal loops.
 func (p *Provider) Discover() ([]string, error) {
+	var paths []string
+
+	globalPaths, err := p.discoverGlobal()
+	if err != nil {
+		return nil, err
+	}
+	paths = append(paths, globalPaths...)
+
+	for _, proj := range p.projectPaths {
+		projPaths, err := p.discoverProject(proj)
+		if err != nil {
+			log.Printf("codex: discover project %s: %v", proj, err)
+			continue
+		}
+		paths = append(paths, projPaths...)
+	}
+	return paths, nil
+}
+
+func (p *Provider) discoverGlobal() ([]string, error) {
 	if _, err := os.Lstat(p.baseDir); os.IsNotExist(err) {
 		return nil, nil
 	} else if err != nil {
@@ -187,259 +169,184 @@ func (p *Provider) Discover() ([]string, error) {
 	}
 
 	var paths []string
-	err := filepath.WalkDir(p.baseDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			log.Printf("codex: discover: skipping %s: %v", path, err)
-			return nil
-		}
-
-		// Symlink resolution: follow file targets, skip directory targets.
-		linfo, statErr := os.Lstat(path)
-		if statErr != nil {
-			log.Printf("codex: discover: lstat %s: %v", path, statErr)
-			return nil
-		}
-		if linfo.Mode()&os.ModeSymlink != 0 {
-			tinfo, terr := os.Stat(path)
-			if terr != nil {
-				log.Printf("codex: discover: skip broken symlink %s: %v", path, terr)
-				return nil
-			}
-			if tinfo.IsDir() {
-				return filepath.SkipDir
-			}
-			// Symlink-to-file: fall through to per-entry filters below.
-		}
-
-		if path == p.baseDir {
-			return nil // descend into root
-		}
-
-		rel, relErr := filepath.Rel(p.baseDir, path)
-		if relErr != nil {
-			return nil
-		}
-		topLevel := strings.SplitN(rel, string(filepath.Separator), 2)[0]
-
-		// At the top level there are two valid kinds of entries:
-		// (a) files in topLevelFiles, (b) directories in allowedTopLevelDirs.
-		if rel == topLevel {
-			// We're at depth 1. Decide based on what kind of entry this is.
-			if d.IsDir() || (linfo.Mode()&os.ModeSymlink != 0 && isSymlinkToDir(path)) {
-				if _, ok := allowedTopLevelDirs[topLevel]; !ok {
-					return filepath.SkipDir
-				}
-				return nil // descend into allowed top-level dir
-			}
-			// Regular file (or symlink-to-file) at the top level.
-			if isExcludedFile(d.Name()) {
-				return nil
-			}
-			if !p.topLevelFiles[d.Name()] {
-				return nil
-			}
-			paths = append(paths, path)
-			return nil
-		}
-
-		// Below depth 1: enforce the subdir's per-file predicate.
-		pred, ok := allowedTopLevelDirs[topLevel]
-		if !ok {
-			// Defensive — shouldn't reach here because we SkipDir at depth 1.
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			// For skills/, reject .system/ subtree without descending.
-			if topLevel == "skills" && filepath.Base(path) == ".system" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if isExcludedFile(d.Name()) {
-			return nil
-		}
-		if !pred(rel) {
-			return nil
-		}
-		paths = append(paths, path)
-		return nil
-	})
+	entries, err := os.ReadDir(p.baseDir)
 	if err != nil {
-		return nil, fmt.Errorf("codex: walk: %w", err)
+		return nil, fmt.Errorf("codex: read base dir: %w", err)
+	}
+	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(p.baseDir, name)
+
+		info, err := os.Stat(full)
+		if err != nil {
+			log.Printf("codex: discover: stat %s: %v", name, err)
+			continue
+		}
+		if info.IsDir() {
+			if linfo, lerr := os.Lstat(full); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			pred, ok := allowedTopLevelDirs[name]
+			if !ok {
+				continue
+			}
+			subPaths, werr := fsutil.WalkSubdir(full, p.baseDir, "codex", pred, nil)
+			if werr != nil {
+				log.Printf("codex: discover %s/: %v", name, werr)
+				continue
+			}
+			paths = append(paths, subPaths...)
+			continue
+		}
+
+		if fsutil.IsCredentialFilename(name) || fsutil.IsJunkFile(name) {
+			continue
+		}
+		if !isAllowedTopLevelFile(p.topLevelFiles, name) {
+			continue
+		}
+		paths = append(paths, full)
 	}
 	return paths, nil
 }
 
-// isSymlinkToDir returns true when path is a symlink whose target is a directory.
-func isSymlinkToDir(path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
+func (p *Provider) discoverProject(proj string) ([]string, error) {
+	proj = fsutil.ExpandHome(proj)
+	info, err := os.Lstat(proj)
+	if os.IsNotExist(err) {
+		return nil, nil
 	}
-	return info.IsDir()
+	if err != nil {
+		return nil, fmt.Errorf("stat project dir %s: %w", proj, err)
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+
+	var paths []string
+	for _, candidate := range []string{
+		filepath.Join(proj, "AGENTS.md"),
+		filepath.Join(proj, "AGENTS.override.md"),
+		filepath.Join(proj, ".codex", "config.toml"),
+	} {
+		if fsutil.FileOrSymlinkToFileExists(candidate) {
+			paths = append(paths, candidate)
+		}
+	}
+
+	codexDir := filepath.Join(proj, ".codex")
+	rulesDir := filepath.Join(codexDir, "rules")
+	if fsutil.DirExists(rulesDir) {
+		subPaths, werr := fsutil.WalkSubdir(rulesDir, codexDir, "codex", allowedTopLevelDirs["rules"], nil)
+		if werr != nil {
+			log.Printf("codex: discover project %s/.codex/rules: %v", proj, werr)
+		} else {
+			paths = append(paths, subPaths...)
+		}
+	}
+	return paths, nil
 }
 
-// Read returns the current on-disk contents keyed by path relative to
-// ~/.codex/.  Unreadable files are skipped with a warning.
+// Read returns current on-disk contents keyed by relative path for global files
+// and absolute path for per-project files.
 func (p *Provider) Read() (map[string][]byte, error) {
 	absPaths, err := p.Discover()
 	if err != nil {
 		return nil, err
 	}
-
 	snapshot := make(map[string][]byte, len(absPaths))
 	for _, abs := range absPaths {
-		rel, err := filepath.Rel(p.baseDir, abs)
-		if err != nil {
-			log.Printf("codex: read: rel path for %s: %v", abs, err)
-			continue
-		}
 		data, err := os.ReadFile(abs)
 		if err != nil {
 			log.Printf("codex: read: skipping %s: %v", abs, err)
 			continue
 		}
-		snapshot[rel] = data
+		snapshot[p.relKey(abs)] = data
 	}
 	return snapshot, nil
 }
 
-// Diff compares snapshot against the current on-disk state.
+// Diff compares snapshot against current on-disk state.
 func (p *Provider) Diff(snapshot map[string][]byte) ([]provider.DiffEntry, error) {
 	current, err := p.Read()
 	if err != nil {
 		return nil, err
 	}
-
-	seen := make(map[string]bool)
-	for k := range current {
-		seen[k] = true
-	}
-	for k := range snapshot {
-		seen[k] = true
-	}
-
-	entries := make([]provider.DiffEntry, 0, len(seen))
-	for rel := range seen {
-		cur, inCurrent := current[rel]
-		snap, inSnapshot := snapshot[rel]
-
-		var status string
-		switch {
-		case inCurrent && !inSnapshot:
-			status = "added"
-		case !inCurrent && inSnapshot:
-			status = "deleted"
-		case bytes.Equal(cur, snap):
-			status = "unchanged"
-		default:
-			status = "modified"
-		}
-
-		entries = append(entries, provider.DiffEntry{
-			Path:   rel,
-			Status: status,
-			Before: snap,
-			After:  cur,
-		})
-	}
-	return entries, nil
+	return fsutil.DiffSnapshots(current, snapshot), nil
 }
 
-// Restore writes snapshot files back under ~/.codex/. Thin wrapper around
-// RestoreTo("", snapshot).
+// Restore writes snapshot files back under ~/.codex/.
 func (p *Provider) Restore(snapshot map[string][]byte) error {
 	return p.RestoreTo("", snapshot)
 }
 
 // RestoreTo writes snapshot files, enforcing the same allowlist Discover uses.
-// When root is empty, files land at their real destinations under p.baseDir;
-// otherwise destinations are re-rooted under <root>/<provider-base>/...
 func (p *Provider) RestoreTo(root string, snapshot map[string][]byte) error {
-	for rel, data := range snapshot {
-		name := filepath.Base(rel)
-
-		if isExcludedFile(name) {
-			log.Printf("codex: restore: skipping excluded file %s", rel)
+	for key, data := range snapshot {
+		base := filepath.Base(key)
+		if fsutil.IsCredentialFilename(base) || fsutil.IsJunkFile(base) {
+			log.Printf("codex: restore: skipping excluded file %s", key)
 			continue
 		}
-
-		topLevel := strings.SplitN(rel, string(filepath.Separator), 2)[0]
-		if rel == topLevel {
-			// Top-level file path.
-			if !p.topLevelFiles[name] {
-				log.Printf("codex: restore: skipping non-allowlisted top-level file %s", rel)
-				continue
-			}
-		} else {
-			// Path inside a subdirectory.
-			pred, ok := allowedTopLevelDirs[topLevel]
-			if !ok {
-				log.Printf("codex: restore: skipping non-allowlisted subdir %s", rel)
-				continue
-			}
-			if !pred(rel) {
-				log.Printf("codex: restore: skipping non-matching file under %s/: %s",
-					topLevel, rel)
-				continue
-			}
-		}
-
-		dest := filepath.Join(p.baseDir, rel)
-		// Path-traversal check runs against the real baseDir, before rerooting.
-		if !strings.HasPrefix(filepath.Clean(dest)+string(filepath.Separator),
-			filepath.Clean(p.baseDir)+string(filepath.Separator)) {
-			log.Printf("codex: restore: rejecting path traversal attempt: %s", rel)
+		dest := p.absPath(key)
+		if dest == "" {
+			log.Printf("codex: restore: skipping non-allowlisted path %s", key)
 			continue
 		}
-		dest = rerootPath(root, dest)
-		if err := atomicWrite(dest, data); err != nil {
-			return fmt.Errorf("codex: restore %s: %w", rel, err)
+		if !fsutil.IsUnder(dest, p.baseDir) && !fsutil.IsUnderAny(dest, p.projectPaths) {
+			log.Printf("codex: restore: rejecting path traversal attempt: %s", key)
+			continue
+		}
+		dest = fsutil.RerootPath(root, dest)
+		if err := fsutil.AtomicWrite(dest, data); err != nil {
+			return fmt.Errorf("codex: restore %s: %w", key, err)
 		}
 	}
 	return nil
 }
 
-// rerootPath re-roots an absolute destination under root. Returns dest
-// unchanged when root is empty.
-func rerootPath(root, dest string) string {
-	if root == "" {
-		return dest
+func (p *Provider) relKey(abs string) string {
+	rel, err := filepath.Rel(p.baseDir, abs)
+	if err == nil && !strings.HasPrefix(rel, "..") {
+		return rel
 	}
-	clean := filepath.Clean(dest)
-	if filepath.IsAbs(clean) {
-		return filepath.Join(root, clean[1:])
-	}
-	return filepath.Join(root, clean)
+	return abs
 }
 
-// atomicWrite creates parent directories then writes data to dest atomically.
-//
-// Symlink preservation: if dest itself is a symlink (the user dotfile-manages
-// their codex config), we resolve the link and write to the underlying target
-// rather than replacing the link with a regular file. This matches our
-// Discover behaviour, which follows file-target symlinks.
-func atomicWrite(dest string, data []byte) error {
-	if info, err := os.Lstat(dest); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		if resolved, evErr := filepath.EvalSymlinks(dest); evErr == nil {
-			dest = resolved
+func (p *Provider) absPath(key string) string {
+	if filepath.IsAbs(key) {
+		return validateProjectKey(key)
+	}
+	parts := strings.SplitN(key, string(filepath.Separator), 2)
+	if len(parts) == 1 {
+		if !isAllowedTopLevelFile(p.topLevelFiles, key) {
+			return ""
 		}
+		return filepath.Join(p.baseDir, key)
 	}
+	pred, ok := allowedTopLevelDirs[parts[0]]
+	if !ok || !pred(key) {
+		return ""
+	}
+	return filepath.Join(p.baseDir, key)
+}
 
-	dir := filepath.Dir(dest)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("mkdir %s: %w", dir, err)
+func validateProjectKey(key string) string {
+	slashed := filepath.ToSlash(filepath.Clean(key))
+	base := filepath.Base(slashed)
+	if base == "AGENTS.md" || base == "AGENTS.override.md" {
+		return key
 	}
-	tmp := dest + ".amnesiai.tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return fmt.Errorf("write tmp %s: %w", tmp, err)
+	idx := strings.LastIndex(slashed, "/.codex/")
+	if idx < 0 {
+		return ""
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
-		return fmt.Errorf("rename %s -> %s: %w", tmp, dest, err)
+	relUnderCodex := slashed[idx+len("/.codex/"):]
+	if relUnderCodex == "config.toml" {
+		return key
 	}
-	return nil
+	if strings.HasPrefix(relUnderCodex, "rules/") && allowedTopLevelDirs["rules"](relUnderCodex) {
+		return key
+	}
+	return ""
 }

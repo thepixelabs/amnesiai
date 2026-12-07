@@ -11,9 +11,9 @@ import (
 // TestScan_RedactsAWSAccessToken verifies that a string containing an AWS
 // access key pattern is redacted and the finding is reported.
 func TestScan_RedactsAWSAccessToken(t *testing.T) {
-	// AKIA1234567890ABCDEF matches the aws-access-token gitleaks rule.
+	// AKIA234567ABCDEF2345 matches the aws-access-token gitleaks rule.
 	// It is not in gitleaks' allowlist (only "EXAMPLE" variants are).
-	input := []byte("ACCESS_KEY_ID=AKIA1234567890ABCDEF")
+	input := []byte("ACCESS_KEY_ID=AKIA234567ABCDEF2345")
 
 	redacted, findings, err := scan.Scan("settings.json", input)
 	if err != nil {
@@ -36,7 +36,7 @@ func TestScan_RedactsAWSAccessToken(t *testing.T) {
 	}
 
 	// Confirm the raw key is gone from the redacted output.
-	if bytes.Contains(redacted, []byte("AKIA1234567890ABCDEF")) {
+	if bytes.Contains(redacted, []byte("AKIA234567ABCDEF2345")) {
 		t.Errorf("redacted output still contains the raw secret: %q", redacted)
 	}
 
@@ -69,7 +69,7 @@ func TestScan_CleanContentPassesThroughUnchanged(t *testing.T) {
 // TestScanReport_DataUnmodifiedFindingsPopulated verifies that ScanReport
 // returns findings without altering the input bytes.
 func TestScanReport_DataUnmodifiedFindingsPopulated(t *testing.T) {
-	input := []byte("ACCESS_KEY_ID=AKIA1234567890ABCDEF\nregion=us-east-1\n")
+	input := []byte("ACCESS_KEY_ID=AKIA234567ABCDEF2345\nregion=us-east-1\n")
 
 	findings, err := scan.ScanReport("env", input)
 	if err != nil {
@@ -92,12 +92,12 @@ func TestScanReport_DataUnmodifiedFindingsPopulated(t *testing.T) {
 	}
 
 	// Original data must be byte-for-byte identical.
-	if string(input) != "ACCESS_KEY_ID=AKIA1234567890ABCDEF\nregion=us-east-1\n" {
+	if string(input) != "ACCESS_KEY_ID=AKIA234567ABCDEF2345\nregion=us-east-1\n" {
 		t.Errorf("ScanReport modified the input data: %q", input)
 	}
 
 	// The raw key must still be present in input (not redacted).
-	if !bytes.Contains(input, []byte("AKIA1234567890ABCDEF")) {
+	if !bytes.Contains(input, []byte("AKIA234567ABCDEF2345")) {
 		t.Errorf("ScanReport unexpectedly removed the raw key from input data")
 	}
 }
@@ -119,7 +119,7 @@ func TestScanReport_CleanContentReturnsNilFindings(t *testing.T) {
 // TestScanReport_FindingOffsetMatchesSecret verifies that StartByte/EndByte in the
 // returned Finding correctly delimit the secret within the original data.
 func TestScanReport_FindingOffsetMatchesSecret(t *testing.T) {
-	const key = "AKIA1234567890ABCDEF"
+	const key = "AKIA234567ABCDEF2345"
 	input := []byte("ACCESS_KEY_ID=" + key)
 
 	findings, err := scan.ScanReport("env", input)
@@ -146,7 +146,7 @@ func TestScanReport_FindingOffsetMatchesSecret(t *testing.T) {
 // redactions or double-wrap the placeholder.
 func TestScan_IdempotentOnAlreadyRedactedContent(t *testing.T) {
 	// Start with a raw finding, redact it, then scan the redacted output again.
-	original := []byte("ACCESS_KEY_ID=AKIA1234567890ABCDEF")
+	original := []byte("ACCESS_KEY_ID=AKIA234567ABCDEF2345")
 
 	firstPass, _, err := scan.Scan("settings.json", original)
 	if err != nil {
@@ -166,5 +166,46 @@ func TestScan_IdempotentOnAlreadyRedactedContent(t *testing.T) {
 	// The output should be unchanged from the first pass.
 	if !bytes.Equal(secondPass, firstPass) {
 		t.Errorf("second scan changed already-redacted content:\n  got:  %q\n  want: %q", secondPass, firstPass)
+	}
+}
+
+// TestScan_RedactsDuplicateIdenticalSecrets verifies that when the exact same
+// secret value appears multiple times in a file, every occurrence is redacted
+// without corrupting surrounding text.
+func TestScan_RedactsDuplicateIdenticalSecrets(t *testing.T) {
+	const key = "AKIA234567ABCDEF2345"
+	input := []byte("FIRST=" + key + "\nMIDDLE=keep-me\nSECOND=" + key + "\n")
+
+	redacted, findings, err := scan.Scan("env", input)
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(findings) < 2 {
+		t.Fatalf("expected at least 2 findings for duplicate secret, got %d: %+v", len(findings), findings)
+	}
+	if bytes.Contains(redacted, []byte(key)) {
+		t.Errorf("redacted output still contains raw secret: %q", redacted)
+	}
+	want := "FIRST=<REDACTED:aws-access-token>\nMIDDLE=keep-me\nSECOND=<REDACTED:aws-access-token>\n"
+	if string(redacted) != want {
+		t.Errorf("redacted mismatch:\n  got:  %q\n  want: %q", string(redacted), want)
+	}
+}
+
+// TestScan_ConcurrentSafe verifies cached detector initialization and scanning
+// are race-free under concurrent calls.
+func TestScan_ConcurrentSafe(t *testing.T) {
+	input := []byte("ACCESS_KEY_ID=AKIA234567ABCDEF2345\n")
+	done := make(chan error, 8)
+	for range 8 {
+		go func() {
+			_, _, err := scan.Scan("env", input)
+			done <- err
+		}()
+	}
+	for range 8 {
+		if err := <-done; err != nil {
+			t.Errorf("concurrent Scan failed: %v", err)
+		}
 	}
 }

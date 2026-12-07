@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="amnesiai backs up and restores AI coding assistant configs — Claude Code, Gemini CLI, GitHub Copilot, Codex CLI — in one command. Install via Homebrew. New machine, same AI.">
-  <meta name="author" content="The Pixel Labs">
+  <meta name="description" content="amnesiai backs up and restores AI coding assistant configs — Claude Code, Gemini CLI &amp; Antigravity, GitHub Copilot, Codex CLI, OpenCode, and shared Agent Skills — in one command. Install via Homebrew. New machine, same AI.">
+  <meta name="author" content="Pixelabs">
 
   <!-- Canonical -->
   <link rel="canonical" href="https://amnesiai.pixelabs.net/">
@@ -14,14 +14,14 @@
   <meta property="og:url" content="https://amnesiai.pixelabs.net/">
   <meta property="og:site_name" content="amnesiai">
   <meta property="og:title" content="amnesiai — New machine, same AI.">
-  <meta property="og:description" content="amnesiai backs up and restores AI coding assistant configs — Claude Code, Gemini CLI, GitHub Copilot, Codex CLI — in one command. Install via Homebrew. New machine, same AI.">
+  <meta property="og:description" content="amnesiai backs up and restores AI coding assistant configs — Claude Code, Gemini CLI &amp; Antigravity, GitHub Copilot, Codex CLI, OpenCode, and shared Agent Skills — in one command. Install via Homebrew.">
   <meta property="og:image" content="https://amnesiai.pixelabs.net/images/amnesiai_hero.png">
 
   <!-- Twitter Card -->
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:site" content="@thepixelabs">
   <meta name="twitter:title" content="amnesiai — New machine, same AI.">
-  <meta name="twitter:description" content="amnesiai backs up and restores AI coding assistant configs — Claude Code, Gemini CLI, GitHub Copilot, Codex CLI — in one command. Install via Homebrew. New machine, same AI.">
+  <meta name="twitter:description" content="amnesiai backs up and restores AI coding assistant configs — Claude Code, Gemini CLI &amp; Antigravity, GitHub Copilot, Codex CLI, OpenCode, and shared Agent Skills — in one command. Install via Homebrew.">
   <meta name="twitter:image" content="https://amnesiai.pixelabs.net/images/amnesiai_hero.png">
 
   <title>amnesiai — New machine, same AI.</title>
@@ -44,18 +44,18 @@
     "@type": "SoftwareApplication",
     "name": "amnesiai",
     "alternateName": "amnesiai CLI",
-    "description": "Back up and restore AI coding assistant configurations — Claude Code, Gemini CLI, GitHub Copilot, Codex CLI — in one command. Versioned, encrypted, and ready to restore anywhere.",
+    "description": "Back up and restore AI coding assistant configurations — Claude Code, Gemini CLI & Antigravity, GitHub Copilot, Codex CLI, OpenCode, and shared Agent Skills — in one command. Versioned, encrypted, and ready to restore anywhere.",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "macOS, Linux",
     "url": "https://amnesiai.pixelabs.net/",
     "downloadUrl": "https://github.com/thepixelabs/amnesiai/releases",
     "installUrl": "https://github.com/thepixelabs/amnesiai",
-    "softwareVersion": "0.1",
+    "softwareVersion": "0.6.0",
     "releaseNotes": "https://github.com/thepixelabs/amnesiai/releases",
     "license": "https://www.apache.org/licenses/LICENSE-2.0",
     "author": {
       "@type": "Organization",
-      "name": "The Pixel Labs",
+      "name": "Pixelabs",
       "url": "https://pixelabs.net"
     },
     "offers": {
@@ -1517,7 +1517,7 @@
     /* Provider cards grid */
     .providers__grid {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(3, 1fr);
       gap: var(--space-4);
       margin-top: var(--space-10);
     }
@@ -1564,10 +1564,12 @@
       flex-shrink: 0;
     }
 
-    .pc--claude  .provider-card__icon { background: rgba(240,136,62,0.14); }
-    .pc--gemini  .provider-card__icon { background: rgba(88,166,255,0.12); }
-    .pc--copilot .provider-card__icon { background: rgba(46,160,67,0.12); }
-    .pc--codex   .provider-card__icon { background: rgba(168,85,247,0.12); }
+    .pc--claude   .provider-card__icon { background: rgba(240,136,62,0.14); }
+    .pc--gemini   .provider-card__icon { background: rgba(88,166,255,0.12); }
+    .pc--copilot  .provider-card__icon { background: rgba(46,160,67,0.12); }
+    .pc--codex    .provider-card__icon { background: rgba(168,85,247,0.12); }
+    .pc--opencode .provider-card__icon { background: rgba(0,212,255,0.12); }
+    .pc--agents   .provider-card__icon { background: rgba(108,99,255,0.14); }
 
     .provider-card__name {
       font-size: 14px;
@@ -1929,8 +1931,8 @@
         <!-- Left: content -->
         <div class="hero__content">
 
-          <div class="hero__eyebrow" aria-label="v0.1 early access">
-            v0.1 &nbsp;early access
+          <div class="hero__eyebrow" aria-label="v0.6 open source">
+            v0.6 &nbsp;open source
           </div>
 
           <h1 class="hero__headline" id="hero-headline">
@@ -1944,8 +1946,9 @@
 
           <p class="hero__subhead">
             The config you spent months tuning —
-            <strong>Claude Code</strong>, <strong>Gemini CLI</strong>,
-            <strong>Copilot</strong>, <strong>Codex CLI</strong>.
+            <strong>Claude Code</strong>, <strong>Gemini CLI &amp; Antigravity</strong>,
+            <strong>Copilot</strong>, <strong>Codex CLI</strong>, <strong>OpenCode</strong>,
+            and <strong>Agent Skills</strong>.
             Backed up in one command. Versioned, encrypted,
             and ready to restore anywhere.
           </p>
@@ -2045,11 +2048,13 @@
 
 <span class="t-comment"># Back up all AI tool configs</span>
 <span class="t-prompt">~ $ </span><span class="t-cmd">amnesiai <span class="t-flag">backup</span></span>
-<span class="t-out">  ✓ claude-code      ~/.claude/</span>
-<span class="t-out">  ✓ gemini-cli       ~/.gemini/</span>
-<span class="t-out">  ✓ github-copilot   ~/.copilot/</span>
-<span class="t-out">  ✓ codex-cli        ~/.codex/</span>
-<span class="t-out">  snapshot → v2026.04.16-083412.age</span>
+<span class="t-out">  ✓ claude     ~/.claude/</span>
+<span class="t-out">  ✓ gemini     ~/.gemini/</span>
+<span class="t-out">  ✓ copilot    ~/.copilot/</span>
+<span class="t-out">  ✓ codex      ~/.codex/</span>
+<span class="t-out">  ✓ opencode   ~/.config/opencode/</span>
+<span class="t-out">  ✓ agents     ~/.agents/skills/</span>
+<span class="t-out">  Backup complete: 20261207T143022Z</span>
 
 <span class="t-comment"># Restore on any machine</span>
 <span class="t-prompt">~ $ </span><span class="t-cmd">amnesiai <span class="t-flag">restore</span></span><span class="cursor-blink" aria-hidden="true"></span></code></pre>
@@ -2058,7 +2063,7 @@
               <div class="terminal__footer" aria-hidden="true">
                 <div class="terminal__status">
                   <span class="terminal__status-dot"></span>
-                  amnesiai v0.1 ready
+                  amnesiai v0.6 ready
                 </div>
                 <button
                   class="copy-btn"
@@ -2116,9 +2121,10 @@
                   Sealed in a <span class="title-accent">vault.</span>
                 </h3>
                 <p class="how__step-body">
-                  One command scans every AI assistant on your machine, redacts
-                  secrets with embedded gitleaks, and writes an encrypted
-                  <code>.age</code> snapshot. Nothing sensitive leaves unguarded.
+                  One command scans every AI assistant on your machine with
+                  embedded gitleaks and seals an encrypted <code>age</code>
+                  snapshot — lossless inside the vault, or redacted if you opt
+                  out of encryption. Nothing sensitive leaves unguarded.
                 </p>
               </div>
             </div>
@@ -2140,14 +2146,14 @@
               </div>
               <div class="how__step--timeline__copy reveal" style="transition-delay:0.12s;">
                 <div class="how__step-num" aria-hidden="true">02</div>
-                <span class="how__step-tag">amnesiai restore --pick</span>
+                <span class="how__step-tag">amnesiai restore --files</span>
                 <h3 class="how__step-title">
                   Any point in <span class="title-accent">time.</span>
                 </h3>
                 <p class="how__step-body">
                   Every backup is a timestamped snapshot on a visible timeline.
-                  Pick any point in history, preview the diff, and restore with
-                  explicit confirmation — no surprises, no silent overwrites.
+                  Pick any point in history, preview line diffs, cherry-pick
+                  individual files, and confirm hook changes before writing.
                 </p>
               </div>
             </div>
@@ -2197,15 +2203,15 @@
         <div class="providers__header reveal">
           <span class="section-label" style="justify-content:center;">What gets backed up</span>
           <h2 class="section-heading" id="providers-heading" style="margin-top: var(--space-3);">
-            Exactly what gets backed.
+            Exactly what gets backed up.
           </h2>
           <p class="section-sub" style="margin-top:var(--space-3); max-width:520px; margin-inline:auto;">
-            Settings, instructions, agents — the files that took time to tune.
-            Credentials, logs, and session data are never touched.
+            Settings, instructions, agents, skills, and hooks — the files that took time to tune.
+            Credentials, logs, caches, and session history are never touched.
           </p>
         </div>
 
-        <!-- 4-card provider grid -->
+        <!-- 6-card provider grid -->
         <div class="providers__grid" role="list" aria-label="Supported AI tools">
 
         <!-- Claude Code -->
@@ -2220,36 +2226,36 @@
             </div>
           </div>
           <ul class="provider-card__files">
-            <li>CLAUDE.md, settings.json</li>
-            <li>keybindings.json</li>
-            <li>agents/, commands/</li>
-            <li>skills/</li>
+            <li>CLAUDE.md, settings.json, keybindings.json</li>
+            <li>agents/, commands/, rules/</li>
+            <li>hooks/, agent-memory/, skills/</li>
+            <li>per-project .mcp.json &amp; .claude/</li>
           </ul>
           <div class="provider-card__dir">~/.claude/</div>
         </div>
 
-        <!-- Gemini CLI -->
-        <div class="provider-card pc--gemini reveal" role="listitem" style="transition-delay:0.07s;">
+        <!-- Gemini CLI & Antigravity -->
+        <div class="provider-card pc--gemini reveal" role="listitem" style="transition-delay:0.06s;">
           <div class="provider-card__head">
             <div class="provider-card__icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="rgba(88,166,255,0.85)"><polygon points="12,2 22,20 2,20"/></svg>
             </div>
             <div>
-              <div class="provider-card__name">Gemini CLI</div>
+              <div class="provider-card__name">Gemini &amp; Antigravity</div>
               <div class="provider-card__vendor">Google</div>
             </div>
           </div>
           <ul class="provider-card__files">
-            <li>GEMINI.md, settings.json</li>
-            <li>themes/, extensions/</li>
-            <li>agents/, commands/</li>
-            <li>projects.json, trustedFolders.json</li>
+            <li>GEMINI.md, settings.json, themes/</li>
+            <li>agents/, commands/, skills/, hooks/</li>
+            <li>config/{agents,rules,skills,mcp_config}</li>
+            <li>policies/, extensions/, antigravity-cli</li>
           </ul>
           <div class="provider-card__dir">~/.gemini/</div>
         </div>
 
         <!-- GitHub Copilot -->
-        <div class="provider-card pc--copilot reveal" role="listitem" style="transition-delay:0.14s;">
+        <div class="provider-card pc--copilot reveal" role="listitem" style="transition-delay:0.12s;">
           <div class="provider-card__head">
             <div class="provider-card__icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="rgba(46,160,67,0.85)"><path d="M12 2A10 10 0 0 0 2 12c0 4.42 2.87 8.17 6.84 9.5.5.08.66-.23.66-.5v-1.69c-2.77.6-3.36-1.34-3.36-1.34-.46-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.87 1.52 2.34 1.07 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.92 0-1.11.38-2 1.03-2.71-.1-.25-.45-1.29.1-2.64 0 0 .84-.27 2.75 1.02.79-.22 1.65-.33 2.5-.33.85 0 1.71.11 2.5.33 1.91-1.29 2.75-1.02 2.75-1.02.55 1.35.2 2.39.1 2.64.65.71 1.03 1.6 1.03 2.71 0 3.82-2.34 4.66-4.57 4.91.36.31.69.92.69 1.85V21c0 .27.16.59.67.5C19.14 20.16 22 16.42 22 12A10 10 0 0 0 12 2z"/></svg>
@@ -2260,15 +2266,16 @@
             </div>
           </div>
           <ul class="provider-card__files">
-            <li>settings.json, config.json</li>
+            <li>settings.json, config.json, providers.json</li>
             <li>mcp-config.json, lsp-config.json</li>
-            <li>agents/*.agent.md</li>
+            <li>permissions-config.json</li>
+            <li>agents/, instructions/, skills/, hooks/</li>
           </ul>
           <div class="provider-card__dir">~/.copilot/</div>
         </div>
 
         <!-- Codex CLI -->
-        <div class="provider-card pc--codex reveal" role="listitem" style="transition-delay:0.21s;">
+        <div class="provider-card pc--codex reveal" role="listitem" style="transition-delay:0.18s;">
           <div class="provider-card__head">
             <div class="provider-card__icon" aria-hidden="true">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="rgba(168,85,247,0.85)"><rect x="3" y="3" width="18" height="18" rx="3"/></svg>
@@ -2279,18 +2286,58 @@
             </div>
           </div>
           <ul class="provider-card__files">
-            <li>config.toml, AGENTS.md</li>
-            <li>agents/, rules/</li>
-            <li>memories/, skills/</li>
+            <li>config.toml, *.config.toml</li>
+            <li>AGENTS.md, AGENTS.override.md</li>
+            <li>agents/*.toml, rules/*.rules</li>
+            <li>memories/, skills/, hooks/</li>
           </ul>
           <div class="provider-card__dir">~/.codex/</div>
+        </div>
+
+        <!-- OpenCode -->
+        <div class="provider-card pc--opencode reveal" role="listitem" style="transition-delay:0.24s;">
+          <div class="provider-card__head">
+            <div class="provider-card__icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="rgba(0,212,255,0.9)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+            </div>
+            <div>
+              <div class="provider-card__name">OpenCode</div>
+              <div class="provider-card__vendor">Open Source</div>
+            </div>
+          </div>
+          <ul class="provider-card__files">
+            <li>opencode.json, opencode.jsonc</li>
+            <li>AGENTS.md, tui.json</li>
+            <li>agents/, commands/, skills/</li>
+            <li>per-project .opencode/</li>
+          </ul>
+          <div class="provider-card__dir">~/.config/opencode/</div>
+        </div>
+
+        <!-- Shared Agent Skills -->
+        <div class="provider-card pc--agents reveal" role="listitem" style="transition-delay:0.30s;">
+          <div class="provider-card__head">
+            <div class="provider-card__icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="rgba(108,99,255,0.95)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+            </div>
+            <div>
+              <div class="provider-card__name">Agent Skills</div>
+              <div class="provider-card__vendor">Cross-Agent Standard</div>
+            </div>
+          </div>
+          <ul class="provider-card__files">
+            <li>skills/*/SKILL.md</li>
+            <li>references/, scripts/, assets/</li>
+            <li>per-project .agents/skills/</li>
+          </ul>
+          <div class="provider-card__dir">~/.agents/skills/</div>
         </div>
 
         </div><!-- /providers__grid -->
 
         <p class="providers__note reveal" style="margin-top: var(--space-8);">
-          secrets and auth tokens are never backed up — gitleaks scans every snapshot before it writes.
-          <a href="https://github.com/thepixelabs/amnesiai/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" style="color:var(--color-accent);opacity:0.7;margin-left:var(--space-3);">Add a provider →</a>
+          credentials and auth tokens are never backed up — gitleaks scans every snapshot before it writes.
+          <a href="https://github.com/thepixelabs/amnesiai/blob/main/docs/backup-scope-policy.md" target="_blank" rel="noopener noreferrer" style="color:var(--color-accent);opacity:0.85;margin-left:var(--space-3);">Backup scope policy →</a>
         </p>
 
       </div><!-- /container -->
@@ -2530,8 +2577,6 @@
       };
       window.addEventListener('scroll', handler, { passive: true });
       /* Re-run on theme change so a mid-scroll theme switch looks right */
-      document.documentElement.addEventListener('DOMAttrModified', handler);
-      /* MutationObserver fallback for browsers that don't fire DOMAttrModified */
       new MutationObserver(handler).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     }());
 

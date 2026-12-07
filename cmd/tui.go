@@ -282,7 +282,7 @@ func runSettingsFlow() error {
 				tuiPause(r)
 				continue
 			}
-			store, storeErr := getStorage()
+			store, storeErr := getWriteStorage(false)
 			if storeErr != nil {
 				tuiPrintError(storeErr)
 				continue
@@ -537,19 +537,21 @@ func (ui *legacyUI) backupFlow() error {
 		return nil
 	}
 
-	store, err := getStorage()
+	store, err := getWriteStorage(false)
 	if err != nil {
 		tuiPrintError(err)
 		return nil
 	}
 
 	opts := core.BackupOptions{
-		Providers:    providers,
-		ProjectPaths: cfg.ProjectPaths,
-		Overrides:    buildProviderOverrides(),
-		Passphrase:   passphrase,
-		Labels:       labels,
-		Message:      message,
+		Providers:      providers,
+		ProjectPaths:   cfg.ProjectPaths,
+		Overrides:      buildProviderOverrides(),
+		Passphrase:     passphrase,
+		Labels:         labels,
+		Message:        message,
+		NoEncrypt:      passphrase == "",
+		ForceNoEncrypt: getForceNoEncrypt(ui.cmd),
 	}
 
 	var result *core.BackupResult
@@ -558,8 +560,29 @@ func (ui *legacyUI) backupFlow() error {
 		result, opErr = core.Backup(store, opts)
 		return opErr
 	}); spinErr != nil {
-		tuiPrintError(fmt.Errorf("backup failed: %w", spinErr))
-		return nil
+		// Security guard S2: if unencrypted backup was refused because secrets
+		// were detected, give the user an explicit opt-in to redact and proceed.
+		if opts.NoEncrypt && !opts.ForceNoEncrypt && strings.Contains(spinErr.Error(), "--force-no-encrypt") {
+			fmt.Println()
+			fmt.Println(tuiWarnStyle.Render("WARNING: " + spinErr.Error()))
+			if !tuiConfirm("Redact secrets to <REDACTED:...> and create an UNENCRYPTED backup anyway", false, ui.reader()) {
+				fmt.Println(tuiMutedStyle.Render("Backup cancelled."))
+				tuiPause(ui.reader())
+				return nil
+			}
+			opts.ForceNoEncrypt = true
+			if retryErr := tuiWithSpinner("Creating unencrypted redacted backup", func() error {
+				var opErr error
+				result, opErr = core.Backup(store, opts)
+				return opErr
+			}); retryErr != nil {
+				tuiPrintError(fmt.Errorf("backup failed: %w", retryErr))
+				return nil
+			}
+		} else {
+			tuiPrintError(fmt.Errorf("backup failed: %w", spinErr))
+			return nil
+		}
 	}
 
 	incrementBackupCount()
@@ -621,7 +644,7 @@ func tuiPrintBackupContents(result *core.BackupResult) {
 		fmt.Println()
 		fmt.Println(tuiWarnStyle.Render("WARNING: 0 files were backed up."))
 		fmt.Println(tuiMutedStyle.Render("  Likely causes:"))
-		fmt.Println(tuiMutedStyle.Render("  - Provider directories are empty or absent (~/.claude, ~/.codex, ~/.gemini, ~/.copilot)."))
+		fmt.Println(tuiMutedStyle.Render("  - Provider directories are empty or absent (~/.claude, ~/.codex, ~/.gemini, ~/.copilot, ~/.agents, ~/.config/opencode)."))
 		fmt.Println(tuiMutedStyle.Render("  - The files in those directories are not in amnesiai's allowlist."))
 		fmt.Println(tuiMutedStyle.Render("    Add basenames via [provider_overrides.<name>] extra_files in config.toml."))
 		fmt.Println(tuiMutedStyle.Render("  - No per-project paths configured. Edit ~/.amnesiai/config.toml to add them."))
@@ -651,6 +674,24 @@ func tuiWarnUnencryptedBackup(result *core.RestoreResult, r *bufio.Reader) bool 
 		return true
 	}
 	return tuiConfirm("Continue with live restore", false, r)
+}
+
+// tuiConfirmHookChanges implements scope policy P9: when a live restore modifies
+// hook-bearing files, display their diffs and require an explicit confirmation.
+func tuiConfirmHookChanges(peek *core.RestoreResult, mode restoreMode, r *bufio.Reader) bool {
+	if mode != restoreModeLive || len(peek.HookFiles) == 0 {
+		return true
+	}
+	fmt.Fprintln(os.Stderr, "")
+	fmt.Fprintf(os.Stderr, "%s\n", tuiWarnStyle.Render(
+		fmt.Sprintf("WARNING: This restore modifies %d hook-bearing file(s) (hooks can execute arbitrary code):", len(peek.HookFiles)),
+	))
+	for _, hf := range peek.HookFiles {
+		fmt.Fprintf(os.Stderr, "\n--- %s ---\n", hf.ArchPath)
+		fmt.Fprint(os.Stderr, core.FormatLineDiff(hf.Current, hf.Incoming, 30))
+	}
+	fmt.Fprintln(os.Stderr, "")
+	return tuiConfirm("Apply these hook changes", false, r)
 }
 
 // tuiPrintRestoreResult prints the outcome of a restore operation.
@@ -711,10 +752,13 @@ func (ui *legacyUI) restoreFlow() error {
 	}
 
 	var selectedFiles []string
+	var loaded *core.LoadedBackup
+	var passphrase string
+
 	if strings.ToLower(strings.TrimSpace(cherryChoice)) == "c" {
-		// Cherry-pick: collect passphrase early so PeekArchive can decrypt.
-		passphrase := getPassphrase(ui.cmd)
-		if passphrase == "" {
+		// Cherry-pick: collect passphrase early so LoadBackup decrypts ONCE.
+		passphrase = getPassphrase(ui.cmd)
+		if passphrase == "" && entry.Encrypted {
 			noEncrypt, _ := ui.cmd.InheritedFlags().GetBool("no-encrypt")
 			if !noEncrypt {
 				pp, ppErr := internaltui.ReadPassphrase("Decryption passphrase", false)
@@ -725,11 +769,10 @@ func (ui *legacyUI) restoreFlow() error {
 			}
 		}
 
-		var manifest []core.ManifestEntry
 		if spinErr := tuiWithSpinner("Loading backup manifest", func() error {
-			var peekErr error
-			manifest, _, peekErr = core.PeekArchive(store, entry.ID, passphrase)
-			return peekErr
+			var loadErr error
+			loaded, loadErr = core.LoadBackup(store, entry.ID, passphrase)
+			return loadErr
 		}); spinErr != nil {
 			tuiPrintError(fmt.Errorf("peek failed: %w", spinErr))
 			return nil
@@ -737,7 +780,7 @@ func (ui *legacyUI) restoreFlow() error {
 
 		// Filter manifest to only the selected providers.
 		var filtered []core.ManifestEntry
-		for _, me := range manifest {
+		for _, me := range loaded.Manifest {
 			if contains(providers, me.Provider) {
 				filtered = append(filtered, me)
 			}
@@ -765,68 +808,7 @@ func (ui *legacyUI) restoreFlow() error {
 			tuiPrintError(fmt.Errorf("no files selected"))
 			return nil
 		}
-
-		// Now proceed with the rest of the flow, but passphrase is already known.
-		mode, outDir, modeErr := tuiPickRestoreMode(ui.reader())
-		if modeErr != nil {
-			return tuiHandleInputErr(modeErr)
-		}
-		if mode == restoreModeCancel {
-			return nil
-		}
-
-		// Dry-run peek to detect unencrypted backup before committing to a live restore.
-		var peek *core.RestoreResult
-		if spinErr := tuiWithSpinner("Checking backup", func() error {
-			var peekErr error
-			peek, peekErr = core.Restore(store, core.RestoreOptions{
-				BackupID:     entry.ID,
-				Providers:    providers,
-				ProjectPaths: cfg.ProjectPaths,
-				Overrides:    buildProviderOverrides(),
-				Passphrase:   passphrase,
-				DryRun:       true,
-				Files:        selectedFiles,
-			})
-			return peekErr
-		}); spinErr != nil {
-			tuiPrintError(fmt.Errorf("restore failed: %w", spinErr))
-			return nil
-		}
-		if !tuiWarnUnencryptedBackup(peek, ui.reader()) {
-			fmt.Fprintln(os.Stdout, "Restore cancelled.")
-			return nil
-		}
-
-		opts := core.RestoreOptions{
-			BackupID:     entry.ID,
-			Providers:    providers,
-			ProjectPaths: cfg.ProjectPaths,
-			Overrides:    buildProviderOverrides(),
-			Passphrase:   passphrase,
-			DryRun:       mode == restoreModeDryRun,
-			OutDir:       outDir,
-			Files:        selectedFiles,
-		}
-
-		var result *core.RestoreResult
-		if spinErr := tuiWithSpinner("Restoring backup", func() error {
-			var opErr error
-			result, opErr = core.Restore(store, opts)
-			return opErr
-		}); spinErr != nil {
-			tuiPrintError(fmt.Errorf("restore failed: %w", spinErr))
-			return nil
-		}
-
-		tuiClearScreen()
-		tuiPrintSubHeader("Restore result")
-		tuiPrintRestoreResult(result)
-		tuiPause(ui.reader())
-		return nil
 	}
-
-	// Standard (all-files) path — original flow continues below.
 
 	mode, outDir, err := tuiPickRestoreMode(ui.reader())
 	if err != nil {
@@ -836,55 +818,73 @@ func (ui *legacyUI) restoreFlow() error {
 		return nil
 	}
 
-	passphrase := getPassphrase(ui.cmd)
-	if passphrase == "" {
-		noEncrypt, _ := ui.cmd.InheritedFlags().GetBool("no-encrypt")
-		if !noEncrypt {
-			pp, ppErr := internaltui.ReadPassphrase("Decryption passphrase", false)
-			if ppErr != nil {
-				return tuiHandleInputErr(ppErr)
+	if loaded == nil {
+		passphrase = getPassphrase(ui.cmd)
+		if passphrase == "" && entry.Encrypted {
+			noEncrypt, _ := ui.cmd.InheritedFlags().GetBool("no-encrypt")
+			if !noEncrypt {
+				pp, ppErr := internaltui.ReadPassphrase("Decryption passphrase", false)
+				if ppErr != nil {
+					return tuiHandleInputErr(ppErr)
+				}
+				passphrase = pp
 			}
-			passphrase = pp
+		}
+
+		if spinErr := tuiWithSpinner("Loading backup", func() error {
+			var loadErr error
+			loaded, loadErr = core.LoadBackup(store, entry.ID, passphrase)
+			return loadErr
+		}); spinErr != nil {
+			tuiPrintError(fmt.Errorf("restore failed: %w", spinErr))
+			return nil
 		}
 	}
 
-	// Dry-run peek to detect unencrypted backup before committing to a live restore.
-	var allPeek *core.RestoreResult
-	if spinErr := tuiWithSpinner("Checking backup", func() error {
-		var peekErr error
-		allPeek, peekErr = core.Restore(store, core.RestoreOptions{
-			BackupID:     entry.ID,
-			Providers:    providers,
-			ProjectPaths: cfg.ProjectPaths,
-			Overrides:    buildProviderOverrides(),
-			Passphrase:   passphrase,
-			DryRun:       true,
-		})
-		return peekErr
-	}); spinErr != nil {
-		tuiPrintError(fmt.Errorf("restore failed: %w", spinErr))
+	// Dry-run peek against the already-decrypted archive (no second scrypt cost).
+	peek, peekErr := core.RestoreLoaded(loaded, core.RestoreOptions{
+		BackupID:     loaded.BackupID,
+		Providers:    providers,
+		ProjectPaths: cfg.ProjectPaths,
+		Overrides:    buildProviderOverrides(),
+		Passphrase:   passphrase,
+		DryRun:       true,
+		OutDir:       outDir,
+		Files:        selectedFiles,
+	})
+	if peekErr != nil {
+		tuiPrintError(fmt.Errorf("restore failed: %w", peekErr))
 		return nil
 	}
-	if !tuiWarnUnencryptedBackup(allPeek, ui.reader()) {
+	// Surface the unencrypted warning for live mode properly: peek.DryRun is
+	// true only to avoid writing; pass mode-aware result for confirmation.
+	warnView := *peek
+	warnView.DryRun = mode == restoreModeDryRun
+	warnView.OutDir = outDir
+	if !tuiWarnUnencryptedBackup(&warnView, ui.reader()) {
+		fmt.Fprintln(os.Stdout, "Restore cancelled.")
+		return nil
+	}
+	if !tuiConfirmHookChanges(peek, mode, ui.reader()) {
 		fmt.Fprintln(os.Stdout, "Restore cancelled.")
 		return nil
 	}
 
 	opts := core.RestoreOptions{
-		BackupID:     entry.ID,
+		BackupID:     loaded.BackupID,
 		Providers:    providers,
 		ProjectPaths: cfg.ProjectPaths,
 		Overrides:    buildProviderOverrides(),
 		Passphrase:   passphrase,
 		DryRun:       mode == restoreModeDryRun,
 		OutDir:       outDir,
-		Files:        selectedFiles, // nil = all files
+		Files:        selectedFiles,
 	}
 
 	var result *core.RestoreResult
 	if spinErr := tuiWithSpinner("Restoring backup", func() error {
 		var opErr error
-		result, opErr = core.Restore(store, opts)
+		result, opErr = core.RestoreLoaded(loaded, opts)
 		return opErr
 	}); spinErr != nil {
 		tuiPrintError(fmt.Errorf("restore failed: %w", spinErr))
@@ -1030,7 +1030,7 @@ func (ui *legacyUI) diffFlow() error {
 func (ui *legacyUI) listFlow() error {
 	// Loop so a deletion refreshes the list without bouncing back to the main menu.
 	for {
-		store, entries, err := tuiLoadEntries()
+		_, entries, err := tuiLoadEntries()
 		if err != nil {
 			tuiPrintError(err)
 			return nil
@@ -1044,7 +1044,12 @@ func (ui *legacyUI) listFlow() error {
 
 		switch result.Action {
 		case internaltui.ListActionDeleteRequest:
-			if delErr := store.Delete(result.TargetID); delErr != nil {
+			writeStore, wsErr := getWriteStorage(false)
+			if wsErr != nil {
+				tuiPrintError(wsErr)
+				return nil
+			}
+			if delErr := writeStore.Delete(result.TargetID); delErr != nil {
 				tuiPrintError(fmt.Errorf("delete %s: %w", result.TargetID, delErr))
 				return nil
 			}

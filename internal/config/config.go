@@ -68,7 +68,7 @@ type Config struct {
 
 // DefaultProviders returns the full list of supported provider names.
 func DefaultProviders() []string {
-	return []string{"claude", "gemini", "copilot", "codex"}
+	return []string{"claude", "gemini", "copilot", "codex", "agents", "opencode"}
 }
 
 // DefaultBackupDir returns the default backup directory path (~/.amnesiai/backups).
@@ -221,7 +221,7 @@ func Validate(cfg Config) error {
 
 	for _, p := range cfg.Providers {
 		switch p {
-		case "claude", "gemini", "copilot", "codex":
+		case "claude", "gemini", "copilot", "codex", "agents", "opencode":
 			// ok
 		default:
 			return fmt.Errorf("unknown provider %q", p)
