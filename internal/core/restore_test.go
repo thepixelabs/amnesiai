@@ -660,9 +660,10 @@ func TestBackup_SanitizesAbsoluteProjectPathInMetadata(t *testing.T) {
 	}
 
 	res, err := core.Backup(store, core.BackupOptions{
-		Providers:    []string{"testprovider"},
-		ProjectPaths: []string{projDir},
-		Passphrase:   "pass",
+		Providers:      []string{"testprovider"},
+		ProjectPaths:   []string{projDir},
+		NoEncrypt:      true,
+		ForceNoEncrypt: true,
 	})
 	if err != nil {
 		t.Fatalf("Backup: %v", err)
