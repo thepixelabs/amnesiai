@@ -1,3 +1,9 @@
+## [0.6.0](https://github.com/thepixelabs/amnesiai/compare/v0.5.1...v0.6.0) (2026-12-07)
+
+### Features
+
+* 2026 provider scopes, agents & opencode providers, core/security fixes ([#5](https://github.com/thepixelabs/amnesiai/issues/5)) ([d6e0f71](https://github.com/thepixelabs/amnesiai/commit/d6e0f7180cde2e2d7f263a8ef07e41af053b8bea))
+
 ## [0.5.1](https://github.com/thepixelabs/amnesiai/compare/v0.5.0...v0.5.1) (2026-05-31)
 
 ### Bug Fixes
