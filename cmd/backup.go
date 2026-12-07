@@ -11,8 +11,6 @@ import (
 
 	"github.com/thepixelabs/amnesiai/internal/config"
 	"github.com/thepixelabs/amnesiai/internal/core"
-	"github.com/thepixelabs/amnesiai/internal/remote"
-	"github.com/thepixelabs/amnesiai/internal/storage"
 )
 
 var backupCmd = &cobra.Command{
@@ -29,6 +27,8 @@ func init() {
 	backupCmd.Flags().StringArray("label", nil, "labels as key=value pairs (repeatable)")
 	backupCmd.Flags().String("message", "", "commit message override (default: auto-generated)")
 	backupCmd.Flags().Bool("no-push", false, "skip automatic git push for git-remote mode")
+	backupCmd.Flags().Bool("dry-run", false, "discover files and run secret scan without writing a backup")
+	backupCmd.Flags().BoolP("details", "d", false, "show per-rule secret finding breakdown")
 
 	rootCmd.AddCommand(backupCmd)
 }
@@ -50,41 +50,10 @@ func incrementBackupCount() {
 
 func runBackup(cmd *cobra.Command, args []string) error {
 	noPush, _ := cmd.Flags().GetBool("no-push")
-	// AutoPush=false in config also disables push; honour both.
-	if !cfg.AutoPush {
-		noPush = true
-	}
+	dryRun, _ := cmd.Flags().GetBool("dry-run")
+	showDetails, _ := cmd.Flags().GetBool("details")
 
-	// Resolve a scoped token for the bound account so that git push uses the
-	// correct credentials for multi-account setups instead of the ambient token.
-	var tokenEnv []string
-	if cfg.StorageMode == "git-remote" && cfg.GitRemote.URL != "" {
-		st, stErr := config.LoadState()
-		if stErr != nil {
-			fmt.Fprintf(os.Stderr, "warning: could not load state for token resolution: %v\n", stErr)
-		} else if binding, ok := st.LookupBinding(cfg.GitRemote.URL); ok {
-			switch binding.Host {
-			case "github":
-				if tok, tokErr := remote.GHToken(binding.Account); tokErr == nil && tok != "" {
-					tokenEnv = []string{"GH_TOKEN=" + tok}
-				} else if tokErr != nil {
-					fmt.Fprintf(os.Stderr, "warning: could not fetch GH token for %s: %v\n", binding.Account, tokErr)
-				}
-			case "gitlab":
-				if tok, tokErr := remote.GLabToken(binding.Account); tokErr == nil && tok != "" {
-					tokenEnv = []string{"GITLAB_TOKEN=" + tok}
-				} else if tokErr != nil {
-					fmt.Fprintf(os.Stderr, "warning: could not fetch GitLab token for %s: %v\n", binding.Account, tokErr)
-				}
-			}
-		}
-	}
-
-	if err := ensureGitInitIfNeeded(); err != nil {
-		return err
-	}
-
-	store, err := storage.NewWithOptions(cfg.StorageMode, cfg.BackupDir, noPush, tokenEnv)
+	store, err := getWriteStorage(noPush)
 	if err != nil {
 		return err
 	}
@@ -107,15 +76,21 @@ func runBackup(cmd *cobra.Command, args []string) error {
 	noEncrypt := getNoEncrypt(cmd)
 	forceNoEncrypt := getForceNoEncrypt(cmd)
 
+	passphrase := ""
+	if !dryRun {
+		passphrase = getPassphrase(cmd)
+	}
+
 	opts := core.BackupOptions{
 		Providers:      providers,
 		ProjectPaths:   cfg.ProjectPaths,
 		Overrides:      buildProviderOverrides(),
-		Passphrase:     getPassphrase(cmd),
+		Passphrase:     passphrase,
 		Labels:         labels,
 		Message:        message,
 		NoEncrypt:      noEncrypt,
 		ForceNoEncrypt: forceNoEncrypt,
+		DryRun:         dryRun,
 	}
 
 	result, err := core.Backup(store, opts)
@@ -123,11 +98,15 @@ func runBackup(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("backup failed: %w", err)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Backup complete: %s\n", result.ID)
-	fmt.Fprintf(cmd.OutOrStdout(), "Providers: %s\n", strings.Join(result.Providers, ", "))
-	fmt.Fprintf(cmd.OutOrStdout(), "Timestamp: %s\n", result.Timestamp.Format("2006-01-02 15:04:05 UTC"))
-
-	printBackupContents(cmd, result)
+	if dryRun {
+		fmt.Fprintf(cmd.OutOrStdout(), "Dry run: would back up providers: %s\n", strings.Join(result.Providers, ", "))
+		printBackupContents(cmd, result)
+	} else {
+		fmt.Fprintf(cmd.OutOrStdout(), "Backup complete: %s\n", result.ID)
+		fmt.Fprintf(cmd.OutOrStdout(), "Providers: %s\n", strings.Join(result.Providers, ", "))
+		fmt.Fprintf(cmd.OutOrStdout(), "Timestamp: %s\n", result.Timestamp.Format("2006-01-02 15:04:05 UTC"))
+		printBackupContents(cmd, result)
+	}
 
 	encrypted := opts.Passphrase != ""
 	isTTY := xterm.IsTerminal(os.Stdout.Fd())
@@ -137,7 +116,11 @@ func runBackup(cmd *cobra.Command, args []string) error {
 			continue
 		}
 		// Summary line — always printed.
-		if encrypted {
+		if dryRun {
+			fmt.Fprintf(cmd.ErrOrStderr(),
+				"WARNING: %d secret(s) detected in %s",
+				len(findings), provName)
+		} else if encrypted {
 			fmt.Fprintf(cmd.ErrOrStderr(),
 				"WARNING: %d secret(s) found in %s (encrypted in archive)",
 				len(findings), provName)
@@ -147,21 +130,32 @@ func runBackup(cmd *cobra.Command, args []string) error {
 				len(findings), provName)
 		}
 
-		// Only show the detail hint and per-rule breakdown when stdout is a TTY.
-		// When piped/redirected we must not leak file paths + rule IDs (S1/Q3).
-		if isTTY {
-			fmt.Fprintf(cmd.ErrOrStderr(), " [pass -d for details]\n")
-			// Group findings by rule ID for a compact display.
+		// Show per-rule breakdown when -d/--details is set (or hint on TTY).
+		// When piped/redirected without -d we do not emit extra detail lines.
+		if showDetails {
+			fmt.Fprintf(cmd.ErrOrStderr(), "\n")
 			ruleCount := make(map[string]int)
 			for _, f := range findings {
 				ruleCount[f.Type]++
 			}
-			for ruleID, count := range ruleCount {
-				fmt.Fprintf(cmd.ErrOrStderr(), "  %dx %s\n", count, ruleID)
+			rules := make([]string, 0, len(ruleCount))
+			for ruleID := range ruleCount {
+				rules = append(rules, ruleID)
 			}
+			sort.Strings(rules)
+			for _, ruleID := range rules {
+				fmt.Fprintf(cmd.ErrOrStderr(), "  %dx %s\n", ruleCount[ruleID], ruleID)
+			}
+		} else if isTTY {
+			fmt.Fprintf(cmd.ErrOrStderr(), " [pass -d for details]\n")
 		} else {
 			fmt.Fprintf(cmd.ErrOrStderr(), "\n")
 		}
+	}
+
+	if dryRun {
+		fmt.Fprintln(cmd.OutOrStdout(), "\nDry run — no backup was written.")
+		return nil
 	}
 
 	incrementBackupCount()
@@ -207,7 +201,7 @@ func printBackupContents(cmd *cobra.Command, result *core.BackupResult) {
 	if total == 0 {
 		fmt.Fprintln(cmd.ErrOrStderr())
 		fmt.Fprintln(cmd.ErrOrStderr(), "WARNING: 0 files were backed up. Likely causes:")
-		fmt.Fprintln(cmd.ErrOrStderr(), "  - Provider directories are empty or absent (~/.claude, ~/.codex, ~/.gemini, ~/.copilot).")
+		fmt.Fprintln(cmd.ErrOrStderr(), "  - Provider directories are empty or absent (~/.claude, ~/.codex, ~/.gemini, ~/.copilot, ~/.agents, ~/.config/opencode).")
 		fmt.Fprintln(cmd.ErrOrStderr(), "  - The files in those directories are not in amnesiai's allowlist.")
 		fmt.Fprintln(cmd.ErrOrStderr(), "    Add basenames you want backed up via [provider_overrides.<name>] extra_files in config.toml.")
 		fmt.Fprintln(cmd.ErrOrStderr(), "  - No per-project paths configured. Edit ~/.amnesiai/config.toml to add them.")

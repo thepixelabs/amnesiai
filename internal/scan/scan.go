@@ -3,6 +3,7 @@
 package scan
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 	"sync"
@@ -11,7 +12,13 @@ import (
 	"github.com/zricethezav/gitleaks/v8/detect"
 )
 
-var configureLoggingOnce sync.Once
+var (
+	configureLoggingOnce sync.Once
+	detectorOnce         sync.Once
+	cachedDetector       *detect.Detector
+	detectorInitErr      error
+	detectorMu           sync.Mutex
+)
 
 // Finding describes a single secret detected in a byte slice.
 type Finding struct {
@@ -20,12 +27,22 @@ type Finding struct {
 	EndByte   int    // end offset (exclusive) in the original data
 }
 
+func getDetector() (*detect.Detector, error) {
+	detectorOnce.Do(func() {
+		cachedDetector, detectorInitErr = detect.NewDetectorDefaultConfig()
+	})
+	if detectorInitErr != nil {
+		return nil, fmt.Errorf("gitleaks config: %w", detectorInitErr)
+	}
+	return cachedDetector, nil
+}
+
 // detectFindings runs gitleaks on data and returns the raw findings without
 // modifying data. It is the shared core used by Scan and ScanReport.
 func detectFindings(path string, data []byte) ([]Finding, error) {
-	detector, err := detect.NewDetectorDefaultConfig()
+	detector, err := getDetector()
 	if err != nil {
-		return nil, fmt.Errorf("gitleaks config: %w", err)
+		return nil, err
 	}
 
 	fragment := detect.Fragment{
@@ -33,42 +50,93 @@ func detectFindings(path string, data []byte) ([]Finding, error) {
 		FilePath: path,
 	}
 
+	detectorMu.Lock()
 	gitleaksFindings := detector.Detect(fragment)
+	detectorMu.Unlock()
+
 	if len(gitleaksFindings) == 0 {
 		return nil, nil
 	}
 
+	// Track per-secret search cursors so duplicate occurrences of the same
+	// secret value resolve to distinct byte offsets instead of all pointing at
+	// the first match.
+	searchCursor := make(map[string]int)
+	seenSpans := make(map[[2]int]bool)
+
 	var findings []Finding
 	for _, f := range gitleaksFindings {
-		startIdx := -1
-		endIdx := -1
-
-		secret := f.Secret
-		if secret != "" {
-			for i := 0; i <= len(data)-len(secret); i++ {
-				if string(data[i:i+len(secret)]) == secret {
-					startIdx = i
-					endIdx = i + len(secret)
-					break
-				}
+		if f.Secret == "" {
+			continue
+		}
+		needle := []byte(f.Secret)
+		from := searchCursor[f.Secret]
+		idx := -1
+		if from <= len(data) {
+			if rel := bytes.Index(data[from:], needle); rel >= 0 {
+				idx = from + rel
 			}
 		}
-
-		if startIdx >= 0 {
-			findings = append(findings, Finding{
-				Type:      f.RuleID,
-				StartByte: startIdx,
-				EndByte:   endIdx,
-			})
+		if idx < 0 {
+			// Two distinct rules matched the same occurrence of the secret;
+			// fall back to searching from 0.
+			idx = bytes.Index(data, needle)
 		}
+		if idx < 0 {
+			continue
+		}
+
+		startIdx := idx
+		endIdx := idx + len(needle)
+		if endIdx > searchCursor[f.Secret] {
+			searchCursor[f.Secret] = endIdx
+		}
+
+		span := [2]int{startIdx, endIdx}
+		if seenSpans[span] {
+			continue
+		}
+		seenSpans[span] = true
+
+		findings = append(findings, Finding{
+			Type:      f.RuleID,
+			StartByte: startIdx,
+			EndByte:   endIdx,
+		})
 	}
 
-	// Return sorted ascending by start byte.
+	// Return sorted ascending by start byte (longest match first on ties).
 	sort.Slice(findings, func(i, j int) bool {
-		return findings[i].StartByte < findings[j].StartByte
+		if findings[i].StartByte != findings[j].StartByte {
+			return findings[i].StartByte < findings[j].StartByte
+		}
+		return findings[i].EndByte > findings[j].EndByte
 	})
 
 	return findings, nil
+}
+
+// mergeOverlapping collapses overlapping findings into non-overlapping spans
+// sorted ascending by StartByte, preventing slice-bounds corruption during
+// in-place redaction when multiple rules match overlapping byte ranges.
+func mergeOverlapping(sorted []Finding) []Finding {
+	if len(sorted) <= 1 {
+		return sorted
+	}
+	merged := make([]Finding, 0, len(sorted))
+	cur := sorted[0]
+	for _, next := range sorted[1:] {
+		if next.StartByte < cur.EndByte {
+			if next.EndByte > cur.EndByte {
+				cur.EndByte = next.EndByte
+			}
+			continue
+		}
+		merged = append(merged, cur)
+		cur = next
+	}
+	merged = append(merged, cur)
+	return merged
 }
 
 // Scan runs the gitleaks detector on the given data (associated with path for
@@ -87,19 +155,17 @@ func Scan(path string, data []byte) (redacted []byte, findings []Finding, err er
 		return data, nil, nil
 	}
 
-	// Sort descending so replacements from the end don't shift earlier offsets.
-	descFindings := make([]Finding, len(findings))
-	copy(descFindings, findings)
-	sort.Slice(descFindings, func(i, j int) bool {
-		return descFindings[i].StartByte > descFindings[j].StartByte
-	})
-
-	// Build redacted copy.
+	// Collapse overlapping spans, then apply replacements from end to start so
+	// earlier byte offsets remain valid.
+	spans := mergeOverlapping(findings)
 	redacted = make([]byte, len(data))
 	copy(redacted, data)
-	for _, f := range descFindings {
+	for i := len(spans) - 1; i >= 0; i-- {
+		f := spans[i]
 		replacement := []byte(fmt.Sprintf("<REDACTED:%s>", f.Type))
-		redacted = append(redacted[:f.StartByte], append(replacement, redacted[f.EndByte:]...)...)
+		tail := append([]byte(nil), redacted[f.EndByte:]...)
+		redacted = append(redacted[:f.StartByte], replacement...)
+		redacted = append(redacted, tail...)
 	}
 
 	return redacted, findings, nil

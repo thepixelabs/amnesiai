@@ -40,6 +40,7 @@ func populateFakeCodexDir(t *testing.T, base string) {
 	mustWrite(filepath.Join(base, "agents", "not_a_toml.json"), `{}`)
 	mustWrite(filepath.Join(base, "rules", "default.rules"), "# default rules")
 	mustWrite(filepath.Join(base, "rules", "custom.rules"), "# custom rules")
+	mustWrite(filepath.Join(base, "rules", "notes.txt"), "not a rules file")
 	mustWrite(filepath.Join(base, "other_dir", "state.json"), `{}`)
 	mustWrite(filepath.Join(base, "auth_token.key"), "private key material")
 	mustWrite(filepath.Join(base, "credentials.json"), `{"api_key":"secret"}`)
@@ -82,6 +83,7 @@ func TestCodexDiscover_ReturnsAllowedFilesAndExcludesOthers(t *testing.T) {
 	want := []string{
 		filepath.Join("agents", "coder.toml"),
 		filepath.Join("agents", "reviewer.toml"),
+		filepath.Join("rules", "custom.rules"),
 		filepath.Join("rules", "default.rules"),
 	}
 	sort.Strings(want)
@@ -119,8 +121,8 @@ func TestCodexDiscover_ExcludesKeyAndCredentialFiles(t *testing.T) {
 		if name == "not_a_toml.json" {
 			t.Errorf("Discover returned non-toml file from agents/: %s", path)
 		}
-		if name == "custom.rules" {
-			t.Errorf("Discover returned custom.rules, which is not in the rules allowlist")
+		if name == "notes.txt" {
+			t.Errorf("Discover returned non-.rules file from rules/: %s", path)
 		}
 	}
 }
@@ -147,9 +149,9 @@ func TestCodexDiscover_AgentsOnlyToml(t *testing.T) {
 	}
 }
 
-// TestCodexDiscover_RulesOnlyDefaultRules verifies that only default.rules is
-// returned from the rules/ directory.
-func TestCodexDiscover_RulesOnlyDefaultRules(t *testing.T) {
+// TestCodexDiscover_RulesOnlyDotRules verifies that all *.rules files are
+// returned from rules/ while non-.rules files are skipped.
+func TestCodexDiscover_RulesOnlyDotRules(t *testing.T) {
 	base := t.TempDir()
 	populateFakeCodexDir(t, base)
 
@@ -159,23 +161,65 @@ func TestCodexDiscover_RulesOnlyDefaultRules(t *testing.T) {
 		t.Fatalf("Discover: %v", err)
 	}
 
+	seen := map[string]bool{}
 	for _, path := range paths {
 		rel, _ := filepath.Rel(base, path)
-		if filepath.Dir(rel) == "rules" && filepath.Base(rel) != "default.rules" {
-			t.Errorf("Discover returned unexpected rules file: %s", rel)
+		if filepath.Dir(rel) == "rules" {
+			if filepath.Ext(rel) != ".rules" {
+				t.Errorf("Discover returned non-.rules file from rules/: %s", rel)
+			}
+			seen[filepath.Base(rel)] = true
+		}
+	}
+	for _, want := range []string{"default.rules", "custom.rules"} {
+		if !seen[want] {
+			t.Errorf("Discover did not return rules/%s", want)
+		}
+	}
+}
+
+// TestCodexDiscover_ProfilesHooksAndProjects verifies named profiles
+// (<name>.config.toml), hooks/, AGENTS.override.md, and per-project files.
+func TestCodexDiscover_ProfilesHooksAndProjects(t *testing.T) {
+	base := t.TempDir()
+	proj := t.TempDir()
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	// default.rules must appear.
-	found := false
-	for _, path := range paths {
-		rel, _ := filepath.Rel(base, path)
-		if rel == filepath.Join("rules", "default.rules") {
-			found = true
+	write(filepath.Join(base, "work.config.toml"), `model = "gpt-5"`)
+	write(filepath.Join(base, "AGENTS.override.md"), "# override")
+	write(filepath.Join(base, "hooks.json"), `{"hooks":[]}`)
+	write(filepath.Join(base, "hooks", "check.sh"), "#!/bin/sh\n")
+	write(filepath.Join(base, "hooks", "__pycache__", "x.pyc"), "junk")
+	write(filepath.Join(proj, "AGENTS.md"), "# project agents")
+	write(filepath.Join(proj, ".codex", "config.toml"), `model = "o4"`)
+
+	p := codex.NewWithProjects(base, []string{proj})
+	snap, err := p.Read()
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	for _, key := range []string{
+		"work.config.toml",
+		"AGENTS.override.md",
+		"hooks.json",
+		filepath.Join("hooks", "check.sh"),
+		filepath.Join(proj, "AGENTS.md"),
+		filepath.Join(proj, ".codex", "config.toml"),
+	} {
+		if _, ok := snap[key]; !ok {
+			t.Errorf("expected key %q in codex snapshot", key)
 		}
 	}
-	if !found {
-		t.Error("Discover did not return rules/default.rules")
+	if _, ok := snap[filepath.Join("hooks", "__pycache__", "x.pyc")]; ok {
+		t.Error("expected __pycache__/x.pyc to be excluded")
 	}
 }
 
@@ -350,7 +394,7 @@ func TestCodexRestore_RejectsNonAllowlistedPaths(t *testing.T) {
 	snapshot := map[string][]byte{
 		filepath.Join("agents", "ok.toml"):       []byte(`[agent]`),
 		filepath.Join("rules", "default.rules"):  []byte("# ok"),
-		filepath.Join("rules", "custom.rules"):   []byte("# should be skipped"),
+		filepath.Join("rules", "notes.txt"):      []byte("should be skipped"),
 		"credentials.json":                       []byte(`{"key":"val"}`),
 		filepath.Join("other_dir", "state.json"): []byte(`{}`),
 	}
@@ -372,7 +416,7 @@ func TestCodexRestore_RejectsNonAllowlistedPaths(t *testing.T) {
 
 	// These must NOT exist.
 	mustNotExist := []string{
-		filepath.Join(base, "rules", "custom.rules"),
+		filepath.Join(base, "rules", "notes.txt"),
 		filepath.Join(base, "credentials.json"),
 		filepath.Join(base, "other_dir", "state.json"),
 	}

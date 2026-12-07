@@ -155,6 +155,7 @@ func TestRestoreCmd_AllUnknownFiles_ReturnsError(t *testing.T) {
 	restoreCmd.Flags().String("out-dir", "", "")
 	restoreCmd.Flags().Bool("force", false, "")
 	restoreCmd.Flags().StringSlice("files", nil, "")
+	restoreCmd.Flags().Bool("allow-hooks", false, "")
 
 	t.Cleanup(func() {
 		// Restore flags to their original registered state so other tests in
@@ -166,6 +167,7 @@ func TestRestoreCmd_AllUnknownFiles_ReturnsError(t *testing.T) {
 		restoreCmd.Flags().String("out-dir", "", "extract files into this directory instead of overwriting real destinations (mirrors the destination layout)")
 		restoreCmd.Flags().Bool("force", false, "with --out-dir: allow writing into a non-empty directory (existing files are never deleted)")
 		restoreCmd.Flags().StringSlice("files", nil, "subset of archive paths to restore (e.g. claude/agents/foo.md). Empty = all files in selected providers")
+		restoreCmd.Flags().Bool("allow-hooks", false, "skip the interactive confirmation prompt for hook-bearing files (required in non-TTY contexts when hooks change)")
 	})
 
 	if err := restoreCmd.ParseFlags([]string{

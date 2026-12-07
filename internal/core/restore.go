@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -36,31 +37,76 @@ type RestoreOptions struct {
 	Files []string
 }
 
+// HookFile describes a hook-bearing file selected for restore so callers can
+// display a diff and ask for explicit confirmation (scope policy P9).
+type HookFile struct {
+	Provider string
+	ArchPath string
+	OrigPath string
+	Current  []byte // current on-disk content, or nil if the file does not exist
+	Incoming []byte // content from the backup archive
+}
+
 // RestoreResult holds the outcome of a restore operation.
 type RestoreResult struct {
 	BackupID          string
 	Providers         []string
 	DryRun            bool
 	OutDir            string
-	Files             int      // number of files restored
-	RestoredPaths     []string // destination paths of files actually written (live restore only)
-	UnencryptedBackup bool     // true if the source backup was not encrypted
-	PlaceholderFiles  []string // archive paths of files that contain <REDACTED: markers
-	UnknownFiles      []string // archive paths requested via opts.Files that were not found in the backup
+	Files             int        // number of files restored
+	RestoredPaths     []string   // destination paths of files actually written (live restore only)
+	UnencryptedBackup bool       // true if the source backup was not encrypted
+	PlaceholderFiles  []string   // archive paths of files that contain <REDACTED: markers
+	UnknownFiles      []string   // archive paths requested via opts.Files that were not found in the backup
+	HookFiles         []HookFile // hook-bearing files included in this restore selection
+}
+
+// LoadedBackup holds an already-loaded, decrypted, and extracted backup archive.
+// Callers that need to inspect/peek a backup and then restore it (CLI restore,
+// TUI cherry-pick) should call LoadBackup once and pass the result to
+// RestoreLoaded to avoid paying the scrypt decryption cost multiple times.
+type LoadedBackup struct {
+	BackupID     string
+	Meta         storage.Metadata
+	ArchiveFiles map[string][]byte
+	Manifest     []ManifestEntry
+}
+
+// Unencrypted reports whether the backup was stored without encryption.
+func (lb *LoadedBackup) Unencrypted() bool {
+	return !lb.Meta.Encrypted
+}
+
+// LoadBackup resolves backupID (empty = latest), loads it from storage,
+// decrypts it with passphrase, and extracts its archive once.
+func LoadBackup(store storage.Storage, backupID, passphrase string) (*LoadedBackup, error) {
+	if backupID == "" {
+		latest, err := store.Latest()
+		if err != nil {
+			return nil, fmt.Errorf("find latest backup: %w", err)
+		}
+		backupID = latest
+	}
+	meta, archiveFiles, manifest, err := loadAndExtract(store, backupID, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	return &LoadedBackup{
+		BackupID:     backupID,
+		Meta:         meta,
+		ArchiveFiles: archiveFiles,
+		Manifest:     manifest,
+	}, nil
 }
 
 // loadAndExtract loads the backup identified by backupID, decrypts it with
-// passphrase, and extracts the archive.  It is the shared prelude used by
-// Restore and PeekArchive; diff.go performs the same steps inline and should
-// be refactored to call this helper in a future hardening pass.
+// passphrase, and extracts the archive. Shared prelude for LoadBackup and Diff.
 func loadAndExtract(store storage.Storage, backupID, passphrase string) (storage.Metadata, map[string][]byte, []ManifestEntry, error) {
 	meta, payload, err := store.Load(backupID)
 	if err != nil {
 		return storage.Metadata{}, nil, nil, fmt.Errorf("load backup %s: %w", backupID, err)
 	}
 
-	// payload is not zeroed after decryption — see Restore for the same policy;
-	// a hardening pass should update both.
 	payload, err = crypto.Decrypt(passphrase, payload)
 	if err != nil {
 		return storage.Metadata{}, nil, nil, fmt.Errorf("decrypt backup %s: %w", backupID, err)
@@ -77,19 +123,23 @@ func loadAndExtract(store storage.Storage, backupID, passphrase string) (storage
 // Restore loads a backup from storage, decrypts it, extracts the archive,
 // and writes files back through the appropriate providers.
 func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error) {
-	backupID := opts.BackupID
-	if backupID == "" {
-		latest, err := store.Latest()
-		if err != nil {
-			return nil, fmt.Errorf("find latest backup: %w", err)
-		}
-		backupID = latest
-	}
-
-	meta, archiveFiles, manifest, err := loadAndExtract(store, backupID, opts.Passphrase)
+	loaded, err := LoadBackup(store, opts.BackupID, opts.Passphrase)
 	if err != nil {
 		return nil, err
 	}
+	return RestoreLoaded(loaded, opts)
+}
+
+// RestoreLoaded executes a restore (dry-run, out-dir, or live) against an
+// already-decrypted LoadedBackup without decrypting a second time.
+func RestoreLoaded(loaded *LoadedBackup, opts RestoreOptions) (*RestoreResult, error) {
+	if loaded == nil {
+		return nil, errors.New("restore: nil LoadedBackup")
+	}
+	backupID := loaded.BackupID
+	meta := loaded.Meta
+	archiveFiles := loaded.ArchiveFiles
+	manifest := loaded.Manifest
 
 	restoreProviders := opts.Providers
 	if len(restoreProviders) == 0 {
@@ -110,27 +160,26 @@ func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error)
 	}
 
 	providerSnapshots := make(map[string]map[string][]byte)
+	var selectedEntries []ManifestEntry
 	for _, entry := range manifest {
 		if !containsString(restoreProviders, entry.Provider) {
 			continue
 		}
-		// Allowlist check comes before the provider-snapshot map init so we
-		// never allocate a snapshot map for a provider that contributes zero
-		// matching files (readability; behaviour is unchanged).
 		if filesAllowlist != nil {
 			if !filesAllowlist[entry.ArchPath] {
 				continue
 			}
 			matchedFiles[entry.ArchPath] = true
 		}
-		if _, ok := providerSnapshots[entry.Provider]; !ok {
-			providerSnapshots[entry.Provider] = make(map[string][]byte)
-		}
 		data, ok := archiveFiles[entry.ArchPath]
 		if !ok {
 			continue
 		}
+		if _, ok := providerSnapshots[entry.Provider]; !ok {
+			providerSnapshots[entry.Provider] = make(map[string][]byte)
+		}
 		providerSnapshots[entry.Provider][entry.OrigPath] = data
+		selectedEntries = append(selectedEntries, entry)
 	}
 
 	// Compute unknown paths: requested but not present in the backup after
@@ -158,6 +207,10 @@ func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error)
 			placeholderFiles = append(placeholderFiles, archPath)
 		}
 	}
+	sort.Strings(placeholderFiles)
+
+	// Identify hook-bearing files among the selected entries (policy P9).
+	hookFiles := collectHookFiles(selectedEntries, archiveFiles, opts)
 
 	if opts.DryRun {
 		fileCount := 0
@@ -173,6 +226,7 @@ func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error)
 			UnencryptedBackup: !meta.Encrypted,
 			PlaceholderFiles:  placeholderFiles,
 			UnknownFiles:      unknownFiles,
+			HookFiles:         hookFiles,
 		}, nil
 	}
 
@@ -204,6 +258,7 @@ func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error)
 			UnencryptedBackup: !meta.Encrypted,
 			PlaceholderFiles:  placeholderFiles,
 			UnknownFiles:      unknownFiles,
+			HookFiles:         hookFiles,
 		}, nil
 	}
 
@@ -214,6 +269,7 @@ func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error)
 	for provName, snapshot := range providerSnapshots {
 		p, err := provider.Get(provName, provider.ProviderOpts{
 			ProjectPaths: opts.ProjectPaths,
+			Overrides:    opts.Overrides,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("get provider %s for restore: %w", provName, err)
@@ -227,6 +283,7 @@ func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error)
 			restoredPaths = append(restoredPaths, origPath)
 		}
 	}
+	sort.Strings(restoredProviders)
 	sort.Strings(restoredPaths)
 
 	return &RestoreResult{
@@ -238,7 +295,87 @@ func Restore(store storage.Storage, opts RestoreOptions) (*RestoreResult, error)
 		UnencryptedBackup: !meta.Encrypted,
 		PlaceholderFiles:  placeholderFiles,
 		UnknownFiles:      unknownFiles,
+		HookFiles:         hookFiles,
 	}, nil
+}
+
+// IsHookBearingFile reports whether an archive entry is a hook script or a
+// settings file that defines executable hooks (scope policy P9).
+func IsHookBearingFile(archPath string, data []byte) bool {
+	slashed := filepath.ToSlash(archPath)
+	parts := strings.Split(slashed, "/")
+	for _, seg := range parts[:len(parts)-1] {
+		if seg == "hooks" {
+			return true
+		}
+	}
+	base := strings.ToLower(filepath.Base(slashed))
+	if base == "hooks.json" {
+		return true
+	}
+	if strings.HasSuffix(base, ".json") {
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(data, &doc); err == nil {
+			if raw, ok := doc["hooks"]; ok {
+				trimmed := bytes.TrimSpace(raw)
+				if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("{}")) && !bytes.Equal(trimmed, []byte("[]")) {
+					return true
+				}
+			}
+		}
+	}
+	if strings.HasSuffix(base, ".toml") {
+		text := string(data)
+		if strings.Contains(text, "[hooks]") || strings.Contains(text, "[managed_hooks]") || strings.Contains(text, "[[hooks") {
+			return true
+		}
+	}
+	return false
+}
+
+// collectHookFiles returns HookFile entries for every hook-bearing file in
+// selected whose incoming bytes differ from the current on-disk file.
+func collectHookFiles(selected []ManifestEntry, archiveFiles map[string][]byte, opts RestoreOptions) []HookFile {
+	// Cache current provider snapshots lazily so we only read providers that
+	// actually contain a hook-bearing entry.
+	currentByProvider := make(map[string]map[string][]byte)
+	var hooks []HookFile
+	for _, entry := range selected {
+		incoming := archiveFiles[entry.ArchPath]
+		if !IsHookBearingFile(entry.ArchPath, incoming) {
+			continue
+		}
+		curSnap, loaded := currentByProvider[entry.Provider]
+		if !loaded {
+			if p, err := provider.Get(entry.Provider, provider.ProviderOpts{
+				ProjectPaths: opts.ProjectPaths,
+				Overrides:    opts.Overrides,
+			}); err == nil {
+				if snap, rerr := p.Read(); rerr == nil {
+					curSnap = snap
+				}
+			}
+			currentByProvider[entry.Provider] = curSnap
+		}
+		var cur []byte
+		if curSnap != nil {
+			cur = curSnap[entry.OrigPath]
+		}
+		if bytes.Equal(cur, incoming) {
+			continue // unchanged hook file; no hook modification on disk
+		}
+		hooks = append(hooks, HookFile{
+			Provider: entry.Provider,
+			ArchPath: entry.ArchPath,
+			OrigPath: entry.OrigPath,
+			Current:  cur,
+			Incoming: incoming,
+		})
+	}
+	sort.Slice(hooks, func(i, j int) bool {
+		return hooks[i].ArchPath < hooks[j].ArchPath
+	})
+	return hooks
 }
 
 // validateOutDir ensures outDir is a safe inspection target:
@@ -366,11 +503,11 @@ func expandHomePath(p string) string {
 // the cherry-pick file picker. Decryption errors surface to the caller.
 // The second return value is true when the backup was stored unencrypted.
 func PeekArchive(store storage.Storage, backupID, passphrase string) ([]ManifestEntry, bool, error) {
-	meta, _, manifest, err := loadAndExtract(store, backupID, passphrase)
+	loaded, err := LoadBackup(store, backupID, passphrase)
 	if err != nil {
 		return nil, false, err
 	}
-	return manifest, !meta.Encrypted, nil
+	return loaded.Manifest, loaded.Unencrypted(), nil
 }
 
 func containsString(slice []string, s string) bool {

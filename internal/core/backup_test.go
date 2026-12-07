@@ -294,10 +294,10 @@ func TestBackupEncryption_WrongPassphraseReturnsError(t *testing.T) {
 func TestBackup_ScanRedactsSecrets(t *testing.T) {
 	store := newStore(t)
 
-	// AKIA1234567890ABCDEF is the pattern used in scan_test.go for the
+	// AKIA234567ABCDEF2345 is the pattern used in scan_test.go for the
 	// aws-access-token gitleaks rule. It must not appear verbatim in the archive.
 	snap := map[string][]byte{
-		"config/env": []byte("ACCESS_KEY_ID=AKIA1234567890ABCDEF\nregion=us-east-1\n"),
+		"config/env": []byte("ACCESS_KEY_ID=AKIA234567ABCDEF2345\nregion=us-east-1\n"),
 	}
 
 	result := runBackup(t, store, snap, core.BackupOptions{})
@@ -310,7 +310,7 @@ func TestBackup_ScanRedactsSecrets(t *testing.T) {
 		t.Fatalf("archive missing entry %q", archPath)
 	}
 
-	if strings.Contains(string(content), "AKIA1234567890ABCDEF") {
+	if strings.Contains(string(content), "AKIA234567ABCDEF2345") {
 		t.Errorf("archive still contains the raw AWS key; expected it to be redacted: %q", content)
 	}
 
@@ -329,7 +329,7 @@ func TestBackup_ScanRedactsSecrets(t *testing.T) {
 func TestBackup_FindingsReportedForSecrets(t *testing.T) {
 	store := newStore(t)
 	testMock.snapshot = map[string][]byte{
-		"config/env": []byte("ACCESS_KEY_ID=AKIA1234567890ABCDEF"),
+		"config/env": []byte("ACCESS_KEY_ID=AKIA234567ABCDEF2345"),
 	}
 
 	result, err := core.Backup(store, core.BackupOptions{
@@ -548,7 +548,7 @@ func TestBackup_MetadataProvidersMatchActualProviders(t *testing.T) {
 // is protected by the passphrase.
 func TestBackupWithEncryption_SecretsAreLossless(t *testing.T) {
 	const passphrase = "lossless-passphrase"
-	const key = "AKIA1234567890ABCDEF"
+	const key = "AKIA234567ABCDEF2345"
 	store := newStore(t)
 
 	snap := map[string][]byte{
@@ -585,7 +585,7 @@ func TestBackupWithEncryption_SecretsAreLossless(t *testing.T) {
 // --no-encrypt + --force-no-encrypt are both set, the backup succeeds with
 // <REDACTED:...> placeholders in the archive and findings are reported.
 func TestBackupNoEncryptForceNoEncrypt_RedactionPresent(t *testing.T) {
-	const key = "AKIA1234567890ABCDEF"
+	const key = "AKIA234567ABCDEF2345"
 	store := newStore(t)
 
 	snap := map[string][]byte{
@@ -622,7 +622,7 @@ func TestBackupNoEncrypt_SecretsFound_ReturnsError(t *testing.T) {
 	store := newStore(t)
 
 	snap := map[string][]byte{
-		"config/env": []byte("ACCESS_KEY_ID=AKIA1234567890ABCDEF"),
+		"config/env": []byte("ACCESS_KEY_ID=AKIA234567ABCDEF2345"),
 	}
 	testMock.snapshot = snap
 	_, err := core.Backup(store, core.BackupOptions{
@@ -648,7 +648,7 @@ func TestBackupNoEncrypt_SecretsFound_ReturnsError(t *testing.T) {
 // storage.Metadata.Findings contains a FindingSummary entry with the correct
 // RuleID, File, and a non-empty SecretHash for every detected secret.
 func TestBackupStoredFindings_PopulatedInMetadata(t *testing.T) {
-	const key = "AKIA1234567890ABCDEF"
+	const key = "AKIA234567ABCDEF2345"
 	store := newStore(t)
 
 	snap := map[string][]byte{

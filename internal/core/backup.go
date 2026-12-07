@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ type BackupOptions struct {
 	Message        string                               // optional commit message override
 	NoEncrypt      bool                                 // true when caller explicitly opted out of encryption
 	ForceNoEncrypt bool                                 // suppresses the secrets-found guard when NoEncrypt is true
+	DryRun         bool                                 // discover and scan only; do not archive, encrypt, or write to storage
 }
 
 // BackupResult holds the outcome of a backup operation.
@@ -43,6 +45,7 @@ type BackupResult struct {
 	Providers []string
 	Findings  map[string][]scan.Finding // per-provider secret findings
 	Files     map[string][]string       // per-provider list of paths included in the archive
+	DryRun    bool                      // true when BackupOptions.DryRun was set
 }
 
 // fileEntry holds a single file's provider, relative path, and content for
@@ -153,13 +156,29 @@ func Backup(store storage.Storage, opts BackupOptions) (*BackupResult, error) {
 		}
 	}
 
-	// Build storage findings: RuleID, relative path, and hex SHA-256 of the raw
-	// secret bytes. The secret itself is never stored.
+	if opts.DryRun {
+		for _, paths := range perProviderFiles {
+			sort.Strings(paths)
+		}
+		return &BackupResult{
+			Timestamp: time.Now().UTC(),
+			Providers: actualProviderNames,
+			Findings:  allFindings,
+			Files:     perProviderFiles,
+			DryRun:    true,
+		}, nil
+	}
+
+	// Build storage findings: RuleID, sanitized relative path, and hex SHA-256
+	// of the raw secret bytes. The secret itself is never stored, and absolute
+	// per-project paths are stripped to avoid leaking local directory names in
+	// unencrypted metadata.json.
 	var storedFindings map[string][]storage.FindingSummary
 	if len(allFindingData) > 0 {
 		storedFindings = make(map[string][]storage.FindingSummary)
 		for provName, sources := range allFindingData {
 			for _, src := range sources {
+				sanitizedPath := sanitizeMetadataPath(src.relPath, opts.ProjectPaths)
 				for _, f := range src.findings {
 					var secretHash string
 					if f.StartByte >= 0 && f.EndByte <= len(src.origData) && f.StartByte < f.EndByte {
@@ -169,7 +188,7 @@ func Backup(store storage.Storage, opts BackupOptions) (*BackupResult, error) {
 					}
 					storedFindings[provName] = append(storedFindings[provName], storage.FindingSummary{
 						RuleID:     f.Type,
-						File:       src.relPath,
+						File:       sanitizedPath,
 						SecretHash: secretHash,
 					})
 				}
@@ -189,6 +208,16 @@ func Backup(store storage.Storage, opts BackupOptions) (*BackupResult, error) {
 		return nil, fmt.Errorf("encrypt: %w", err)
 	}
 
+	// Clone user labels and attach internal _filecount_<provider> entries so
+	// git commit messages can report per-provider file count deltas.
+	metaLabels := make(map[string]string, len(opts.Labels)+len(perProviderFiles))
+	for k, v := range opts.Labels {
+		metaLabels[k] = v
+	}
+	for provName, paths := range perProviderFiles {
+		metaLabels["_filecount_"+provName] = strconv.Itoa(len(paths))
+	}
+
 	// Build metadata using the names of providers that were actually resolved,
 	// not opts.Providers (which may be empty when all providers are requested).
 	now := time.Now().UTC()
@@ -196,7 +225,7 @@ func Backup(store storage.Storage, opts BackupOptions) (*BackupResult, error) {
 		ID:        now.Format("20060102T150405Z"),
 		Timestamp: now,
 		Providers: actualProviderNames,
-		Labels:    opts.Labels,
+		Labels:    metaLabels,
 		Message:   opts.Message,
 		Encrypted: opts.Passphrase != "",
 		Findings:  storedFindings,
@@ -377,4 +406,22 @@ type ManifestEntry struct {
 	Provider string `json:"provider"`
 	ArchPath string `json:"arch_path"`
 	OrigPath string `json:"orig_path"`
+}
+
+// sanitizeMetadataPath strips absolute filesystem prefixes from per-project
+// paths before writing FindingSummary.File into unencrypted metadata.json.
+// Global relative paths (e.g. "settings.json") are returned unchanged.
+func sanitizeMetadataPath(p string, projectPaths []string) string {
+	if !filepath.IsAbs(p) {
+		return p
+	}
+	cleanP := filepath.Clean(p)
+	for _, proj := range projectPaths {
+		expanded := expandHomePath(proj)
+		cleanProj := filepath.Clean(expanded)
+		if rel, err := filepath.Rel(cleanProj, cleanP); err == nil && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(filepath.Join("<project>", rel))
+		}
+	}
+	return filepath.ToSlash(filepath.Join("<project>", filepath.Base(cleanP)))
 }

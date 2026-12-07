@@ -39,7 +39,7 @@ func runDelete(cmd *cobra.Command, args []string) error {
 	id := args[0]
 	yes, _ := cmd.Flags().GetBool("yes")
 
-	store, err := getStorage()
+	store, err := getWriteStorage(false)
 	if err != nil {
 		return err
 	}
