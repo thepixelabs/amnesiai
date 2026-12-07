@@ -45,6 +45,7 @@ func detectFindings(path string, data []byte) ([]Finding, error) {
 		return nil, err
 	}
 
+	//nolint:staticcheck // gitleaks v8 Detect() requires detect.Fragment until v9
 	fragment := detect.Fragment{
 		Raw:      string(data),
 		FilePath: path,
